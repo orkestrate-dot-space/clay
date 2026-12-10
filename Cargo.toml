@@ -1,3 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/clay-core"]
+members = [
+    "crates/clay-core",
+    "crates/clay-isolate-quickjs",
+    "crates/clay-isolate-wasm",
+    "crates/clay-macros",
+]
