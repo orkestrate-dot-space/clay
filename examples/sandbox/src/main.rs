@@ -57,7 +57,21 @@ struct StackFile {
 }
 
 fn main() {
-    let code = match dispatch() {
+    // The Runtime/isolate APIs are async (executor-agnostic in
+    // clay-core); this CLI drives them on a minimal current-thread
+    // tokio runtime — commands are sequential, so no worker pool is
+    // needed.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: failed to start async runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    let code = match runtime.block_on(dispatch()) {
         Ok(()) => 0,
         Err(message) => {
             eprintln!("error: {message}");
@@ -67,7 +81,7 @@ fn main() {
     std::process::exit(code);
 }
 
-fn dispatch() -> Result<(), String> {
+async fn dispatch() -> Result<(), String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (state_dir, rest) = extract_state_dir(&argv)?;
     if rest.is_empty() {
@@ -78,11 +92,11 @@ fn dispatch() -> Result<(), String> {
             println!("{USAGE}");
             Ok(())
         }
-        "run" => cmd_run(&state_dir, &rest[1..]),
-        "submit" => cmd_submit(&state_dir, &rest[1..]),
-        "activate" => cmd_activate(&state_dir, &rest[1..]),
-        "drop" => cmd_drop(&state_dir, &rest[1..]),
-        "stack" => cmd_stack(&state_dir),
+        "run" => cmd_run(&state_dir, &rest[1..]).await,
+        "submit" => cmd_submit(&state_dir, &rest[1..]).await,
+        "activate" => cmd_activate(&state_dir, &rest[1..]).await,
+        "drop" => cmd_drop(&state_dir, &rest[1..]).await,
+        "stack" => cmd_stack(&state_dir).await,
         other => Err(format!("unknown command '{other}'\n{USAGE}")),
     }
 }
@@ -268,19 +282,20 @@ fn format_checks(report: &AdmissionReport) -> String {
 /// or corrupt persisted overlay, admission rejection, load failure)
 /// is fatal for this invocation — nothing runs on a trusted stack
 /// restored from disk.
-fn build_runtime(state: &Path) -> Result<Runtime, String> {
+async fn build_runtime(state: &Path) -> Result<Runtime, String> {
     ensure_layout(state)?;
     let active_names = read_stack(state)?;
     let table = effects::build_effect_table(&kv_path(state))?;
     let base = base::build_base()?;
     let isolate: Arc<dyn Isolate> = Arc::new(QuickJsIsolate::new());
     let runtime = Runtime::new(base, isolate, table, ResourceLimits::default())
+        .await
         .map_err(|error| format!("failed to build runtime: {error}"))?;
 
     for name in &active_names {
         let overlay = load_persisted_overlay(state, name)
             .map_err(|error| format!("startup re-admission failed: {error}"))?;
-        let report = runtime.submit(overlay);
+        let report = runtime.submit(overlay).await;
         if !report.is_admitted() {
             let detail = format_checks(&report);
             append_history(
@@ -300,7 +315,7 @@ fn build_runtime(state: &Path) -> Result<Runtime, String> {
         let admitted = report
             .into_admitted()
             .ok_or_else(|| format!("startup re-admission of '{name}' produced no token"))?;
-        runtime.activate(admitted).map_err(|error| {
+        runtime.activate(admitted).await.map_err(|error| {
             format!("startup re-admission of active overlay '{name}' failed to activate: {error}")
         })?;
     }
@@ -409,14 +424,16 @@ fn parse_run_args(args: &[String]) -> Result<(String, Vec<String>), String> {
     }
 }
 
-fn cmd_run(state: &Path, args: &[String]) -> Result<(), String> {
+async fn cmd_run(state: &Path, args: &[String]) -> Result<(), String> {
     let (cmd, cmd_args) = parse_run_args(args)?;
-    let runtime = build_runtime(state)?;
+    let runtime = build_runtime(state).await?;
     let exec_result = runtime
         .invoke(&base::policy_id(), json!({"cmd": cmd, "args": cmd_args}))
+        .await
         .map_err(|error| format!("run failed in policy slot: {error}"))?;
     let formatted = runtime
         .invoke(&base::format_id(), exec_result)
+        .await
         .map_err(|error| format!("run failed in format slot: {error}"))?;
     let text = serde_json::to_string(&formatted)
         .map_err(|error| format!("failed to render result: {error}"))?;
@@ -424,13 +441,13 @@ fn cmd_run(state: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_submit(state: &Path, args: &[String]) -> Result<(), String> {
+async fn cmd_submit(state: &Path, args: &[String]) -> Result<(), String> {
     if args.len() != 1 {
         return Err(format!(
             "submit requires exactly one overlay directory\n{USAGE}"
         ));
     }
-    let runtime = build_runtime(state)?;
+    let runtime = build_runtime(state).await?;
     let overlay = load_overlay_dir(Path::new(&args[0]))?;
     let name = overlay.name().clone();
     if runtime.stack().contains(&name) {
@@ -438,7 +455,7 @@ fn cmd_submit(state: &Path, args: &[String]) -> Result<(), String> {
             "overlay '{name}' is already active; drop it before re-submitting"
         ));
     }
-    let report = runtime.submit(overlay.clone());
+    let report = runtime.submit(overlay.clone()).await;
     let checks = serde_json::to_value(&report.checks).unwrap_or(Value::Null);
     if report.is_admitted() {
         persist_overlay(state, &overlay)?;
@@ -461,19 +478,19 @@ fn cmd_submit(state: &Path, args: &[String]) -> Result<(), String> {
     }
 }
 
-fn cmd_activate(state: &Path, args: &[String]) -> Result<(), String> {
+async fn cmd_activate(state: &Path, args: &[String]) -> Result<(), String> {
     if args.len() != 1 {
         return Err(format!(
             "activate requires exactly one overlay name\n{USAGE}"
         ));
     }
     let name = OverlayName::new(&args[0]).map_err(|error| error.to_string())?;
-    let runtime = build_runtime(state)?;
+    let runtime = build_runtime(state).await?;
     if runtime.stack().contains(&name) {
         return Err(format!("overlay '{name}' is already active"));
     }
     let overlay = load_persisted_overlay(state, &name)?;
-    let report = runtime.submit(overlay);
+    let report = runtime.submit(overlay).await;
     if !report.is_admitted() {
         append_history(
             state,
@@ -492,7 +509,7 @@ fn cmd_activate(state: &Path, args: &[String]) -> Result<(), String> {
     let admitted = report
         .into_admitted()
         .ok_or_else(|| format!("re-admission of '{name}' produced no token"))?;
-    if let Err(error) = runtime.activate(admitted) {
+    if let Err(error) = runtime.activate(admitted).await {
         append_history(
             state,
             json!({"event": "activate", "overlay": name.as_str(), "outcome": "load_failed", "error": error.to_string()}),
@@ -508,14 +525,15 @@ fn cmd_activate(state: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_drop(state: &Path, args: &[String]) -> Result<(), String> {
+async fn cmd_drop(state: &Path, args: &[String]) -> Result<(), String> {
     if args.len() != 1 {
         return Err(format!("drop requires exactly one overlay name\n{USAGE}"));
     }
     let name = OverlayName::new(&args[0]).map_err(|error| error.to_string())?;
-    let runtime = build_runtime(state)?;
+    let runtime = build_runtime(state).await?;
     runtime
         .drop(&name)
+        .await
         .map_err(|error| format!("dropping overlay '{name}' failed: {error}"))?;
     write_stack(state, &runtime.stack())?;
     append_history(
@@ -526,8 +544,8 @@ fn cmd_drop(state: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_stack(state: &Path) -> Result<(), String> {
-    let runtime = build_runtime(state)?;
+async fn cmd_stack(state: &Path) -> Result<(), String> {
+    let runtime = build_runtime(state).await?;
     print_stack(&runtime);
     Ok(())
 }

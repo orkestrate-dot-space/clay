@@ -68,9 +68,16 @@ pub enum Error {
     /// Two overlays replace the same slot.
     #[error("replace collision on slot '{0}'")]
     ReplaceCollision(ModuleId),
-    /// `extends` overlays are not implemented in v0.0.1.
-    #[error("extends not supported in v0.0.1")]
-    ExtendsUnsupported,
+    /// A `replaces` overlay was activated after an `extends` overlay on
+    /// the same slot (chains are base → optional replaces → extends…).
+    #[error("replace after extends on slot '{0}'")]
+    ReplaceAfterExtends(ModuleId),
+    /// A module that is not an extends layer's slot module imports
+    /// `clay:prev` (base and replaces modules never may).
+    #[error(
+        "invalid 'clay:prev' import in module '{module}': only an extends layer's slot module may import 'clay:prev'"
+    )]
+    InvalidPrevImport { module: ModuleId },
     /// Manifest (or base slot definition) is structurally invalid.
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
@@ -80,8 +87,8 @@ pub enum Error {
     /// Two modules share an id.
     #[error("duplicate module id '{0}'")]
     DuplicateModuleId(ModuleId),
-    /// Overlay replaces a slot but ships no module for it.
-    #[error("overlay '{overlay}' replaces slot '{slot}' but provides no module for it")]
+    /// Overlay targets a slot but ships no module for it.
+    #[error("overlay '{overlay}' provides no module for targeted slot '{slot}'")]
     MissingReplacementModule {
         overlay: OverlayName,
         slot: ModuleId,

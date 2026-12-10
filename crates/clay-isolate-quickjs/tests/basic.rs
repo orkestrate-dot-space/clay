@@ -8,8 +8,8 @@ use serde_json::json;
 
 use common::{default_limits, module_id, stack};
 
-#[test]
-fn one_plus_one_evaluates() {
+#[tokio::test(flavor = "current_thread")]
+async fn one_plus_one_evaluates() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -20,15 +20,19 @@ fn one_plus_one_evaluates() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     assert_eq!(
-        generation.invoke(&module_id("main"), json!(null)).unwrap(),
+        generation
+            .invoke(&module_id("main"), json!(null))
+            .await
+            .unwrap(),
         json!(2)
     );
 }
 
-#[test]
-fn input_and_output_round_trip_as_json() {
+#[tokio::test(flavor = "current_thread")]
+async fn input_and_output_round_trip_as_json() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -39,6 +43,7 @@ fn input_and_output_round_trip_as_json() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     let value = json!({
         "s": "text",
@@ -52,13 +57,14 @@ fn input_and_output_round_trip_as_json() {
     assert_eq!(
         generation
             .invoke(&module_id("main"), value.clone())
+            .await
             .unwrap(),
         value
     );
 }
 
-#[test]
-fn undefined_return_becomes_json_null() {
+#[tokio::test(flavor = "current_thread")]
+async fn undefined_return_becomes_json_null() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -66,15 +72,19 @@ fn undefined_return_becomes_json_null() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     assert_eq!(
-        generation.invoke(&module_id("main"), json!(1)).unwrap(),
+        generation
+            .invoke(&module_id("main"), json!(1))
+            .await
+            .unwrap(),
         json!(null)
     );
 }
 
-#[test]
-fn cross_module_relative_import() {
+#[tokio::test(flavor = "current_thread")]
+async fn cross_module_relative_import() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -89,17 +99,19 @@ fn cross_module_relative_import() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     assert_eq!(
         generation
             .invoke(&module_id("main"), json!("there"))
+            .await
             .unwrap(),
         json!("hi there")
     );
 }
 
-#[test]
-fn cross_module_exact_module_id_import() {
+#[tokio::test(flavor = "current_thread")]
+async fn cross_module_exact_module_id_import() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -117,15 +129,19 @@ fn cross_module_exact_module_id_import() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     assert_eq!(
-        generation.invoke(&module_id("main"), json!(21)).unwrap(),
+        generation
+            .invoke(&module_id("main"), json!(21))
+            .await
+            .unwrap(),
         json!(42)
     );
 }
 
-#[test]
-fn nested_relative_import_resolves_against_importer() {
+#[tokio::test(flavor = "current_thread")]
+async fn nested_relative_import_resolves_against_importer() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -140,17 +156,19 @@ fn nested_relative_import_resolves_against_importer() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     assert_eq!(
         generation
             .invoke(&module_id("obs/main"), json!(null))
+            .await
             .unwrap(),
         json!("nested-ok")
     );
 }
 
-#[test]
-fn unknown_entry_is_module_not_found() {
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_entry_is_module_not_found() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -158,15 +176,16 @@ fn unknown_entry_is_module_not_found() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     assert!(matches!(
-        generation.invoke(&module_id("ghost"), json!(null)),
+        generation.invoke(&module_id("ghost"), json!(null)).await,
         Err(Error::ModuleNotFound(_))
     ));
 }
 
-#[test]
-fn module_without_default_export_fails_invoke() {
+#[tokio::test(flavor = "current_thread")]
+async fn module_without_default_export_fails_invoke() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -177,9 +196,11 @@ fn module_without_default_export_fails_invoke() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     let error = generation
         .invoke(&module_id("helper"), json!(null))
+        .await
         .unwrap_err();
     assert!(matches!(error, Error::InvokeFailed(_)), "got {error:?}");
     assert!(
@@ -188,8 +209,8 @@ fn module_without_default_export_fails_invoke() {
     );
 }
 
-#[test]
-fn guest_throw_becomes_invoke_failed_with_message() {
+#[tokio::test(flavor = "current_thread")]
+async fn guest_throw_becomes_invoke_failed_with_message() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -200,17 +221,19 @@ fn guest_throw_becomes_invoke_failed_with_message() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     let error = generation
         .invoke(&module_id("main"), json!(null))
+        .await
         .unwrap_err();
     assert!(matches!(error, Error::InvokeFailed(_)), "got {error:?}");
     assert!(error.to_string().contains("boom"), "got {error}");
     assert_eq!(generation.inflight(), 0);
 }
 
-#[test]
-fn async_entry_returning_promise_is_rejected() {
+#[tokio::test(flavor = "current_thread")]
+async fn async_entry_returning_promise_is_supported() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -218,9 +241,13 @@ fn async_entry_returning_promise_is_rejected() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
-    let error = generation
-        .invoke(&module_id("main"), json!(null))
-        .unwrap_err();
-    assert!(error.to_string().contains("promise"), "got {error}");
+    assert_eq!(
+        generation
+            .invoke(&module_id("main"), json!(null))
+            .await
+            .unwrap(),
+        json!(1)
+    );
 }

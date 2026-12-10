@@ -4,13 +4,19 @@
 //! load never yields a handle and the previously serving generation is
 //! untouched. Generations are hot-swappable: a call pins the generation
 //! it started on.
+//!
+//! The async surface is spelled with [`BoxFuture`] (not `async fn` in
+//! trait) so the traits stay dyn-compatible and clay-core gains no
+//! executor dependency: backends may await host resources during load
+//! and invoke (effects, instance acquisition, JS promise driving).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::capability::{CapabilitySet, EffectTable};
+use crate::capability::{BoxFuture, CapabilitySet, EffectTable};
 use crate::error::Result;
 use crate::ids::{GenerationId, ModuleId};
 use crate::manifest::ModuleStack;
@@ -56,15 +62,21 @@ pub trait Isolate: Send + Sync + 'static {
         stack: Arc<ModuleStack>,
         effects: EffectTable,
         limits: ResourceLimits,
-    ) -> Result<Arc<dyn Generation>>;
+    ) -> BoxFuture<'_, Result<Arc<dyn Generation>>>;
 
     /// Load with caller-derived per-layer capability sets (the
-    /// `Runtime` path, 2.2): each module's layer sees exactly the
+    /// `Runtime` path, 2.2): each layer sees exactly the
     /// [`CapabilitySet`] given for it here — slot grants ∩
     /// overlay-declared grants ∩ registered effects — so a layer
     /// calling an effect its manifest did not declare is denied even
-    /// when the slot granted it. Modules missing from the map get an
+    /// when the slot granted it. Layers missing from the map get an
     /// empty set.
+    ///
+    /// The map is keyed by each layer's internal VM name
+    /// ([`crate::SlotLayer::vm_name`] / [`crate::HelperLayer::vm_name`]),
+    /// not by guest module id: several layers of one slot's chain
+    /// share a guest id but never grants, and a `clay:prev` call must
+    /// run the previous layer under *its* set.
     ///
     /// The default implementation ignores the map and delegates to
     /// [`Isolate::load`] (whose backends use their configured sets);
@@ -74,9 +86,9 @@ pub trait Isolate: Send + Sync + 'static {
         stack: Arc<ModuleStack>,
         effects: EffectTable,
         limits: ResourceLimits,
-        _layer_capabilities: &std::collections::BTreeMap<ModuleId, CapabilitySet>,
-    ) -> Result<Arc<dyn Generation>> {
-        self.load(stack, effects, limits)
+        _layer_capabilities: &BTreeMap<String, CapabilitySet>,
+    ) -> BoxFuture<'_, Result<Arc<dyn Generation>>> {
+        Box::pin(async move { self.load(stack, effects, limits).await })
     }
 }
 
@@ -84,7 +96,7 @@ pub trait Isolate: Send + Sync + 'static {
 pub trait Generation: Send + Sync + 'static {
     fn id(&self) -> GenerationId;
 
-    fn invoke(&self, entry: &ModuleId, input: Value) -> Result<Value>;
+    fn invoke(&self, entry: &ModuleId, input: Value) -> BoxFuture<'_, Result<Value>>;
 
     /// Number of invocations currently running on this generation.
     fn inflight(&self) -> usize;

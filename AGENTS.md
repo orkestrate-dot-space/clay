@@ -138,17 +138,58 @@ Overlays compose in explicit order on top of the immutable base.
 
 ## Current status
 
-v0.0.1 Phases 0–3 implemented: `clay-core` types/traits, `EffectTable`,
-pure `compose`, the admission pipeline (schema → capability → budget →
-declared tests, minting `AdmittedOverlay`), the QuickJS isolate with
-per-layer frozen effects and transactional generations, the
-`Runtime` facade (`submit` / `activate` / `drop` / `invoke`), with
-negative tests at each boundary, and the `examples/sandbox`
-file-backed CLI (`sandbox-example`: `run` / `submit` / `activate` /
+v0.0.2 substrate capabilities implemented alongside the v0.0.1
+`sandbox` example (file-backed CLI: `run` / `submit` / `activate` /
 `drop` / `stack`, zero-trusted re-admission of persisted overlays on
-every startup), one working overlay (`format/compact-json`), one
-rejected overlay (`format/requires-exec`), and a binary-driven
-closed-loop integration test. Not yet: bindings, and the WASM
+every startup, one working overlay `format/compact-json`, one
+rejected overlay `format/requires-exec`, binary-driven closed-loop
+test):
+
+- **A1 — async substrate:** executor-agnostic async traits in
+  `clay-core` via `BoxFuture` (zero tokio in `clay-core`): async
+  `EffectHandler` (sync closures still adapt), async
+  `Isolate::load` / `Generation::invoke`, async `EffectTable::call`
+  and `Runtime` (`submit` / `activate` / `drop` / `invoke`, all
+  `&self`, no lock held across an `.await`; invocations pin their
+  generation, so re-entrant invoke from an effect handler is
+  deadlock-free). The QuickJS generation holds a **pool** of
+  instances (idle cap 32; busy generations spawn fresh instances and
+  return/errored instances are recycled/dropped), so concurrent and
+  re-entrant invokes on one generation run on separate instances.
+- **A2 — `extends` stacking:** pure `compose` builds a per-slot
+  chain (base → optional `replaces` → `extends`… in activation
+  order), each layer with its own effective grants/budget and
+  host-only VM name. Only an `extends` layer's slot module may
+  `import prev from "clay:prev"`, running the previous layer under
+  its own grants; base/`replaces`/helper imports are rejected, and
+  `replaces` after `extends` is refused at activate.
+- **A3 — declared sub-slots + cross-slot calls:** overlays may
+  declare attenuated sub-slots (`declares_slots`: fresh id, shipped
+  initial module becoming the `Declared` layer, grants an exact
+  subset of a parent slot's grants, budget ≤ parent ceiling) that
+  later overlays `replaces`/`extends` and `Runtime::invoke` serves
+  directly; dropping the declarer removes the slot unless a
+  dependent overlay blocks recomposition. Any layer may
+  `import fn from "clay:slot/<slot>"` to call that slot's head layer
+  under the head's own effects, with input/output schema validation
+  at the boundary.
+- **A4 — deterministic inspection:** `Runtime::inspect()` /
+  `inspect_json()` return a `RuntimeSnapshot` (base name/version/
+  digest, serving generation, active overlays in activation order,
+  every base/declared slot with parent, schemas, sorted grants,
+  head budget, and full layer chain with VM names/origins) plus a
+  bounded (64, oldest dropped) admission history recording admitted
+  **and** rejected `submit` calls with their check reasons —
+  tokens stripped, ordering canonicalized (`BTreeMap`, sorted
+  grants), so `inspect_json()` is byte-stable for identical
+  histories. See `docs/architecture.md` / `docs/overlays.md`.
+
+Retained from v0.0.1: the admission pipeline (schema → capability →
+budget → declared tests, minting the unforgeable `AdmittedOverlay`
+bound to a base digest; `Runtime::submit` admits against the active
+stack), exact-match capability/budget checks, negative tests at each
+boundary, and transactional hot-swap (a failed load leaves the
+previous generation serving). Not yet: bindings, and the WASM
 isolate placeholder.
 
 **I6 staging:** isolate code is ordinary ES2020 JavaScript (ES modules)

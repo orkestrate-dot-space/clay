@@ -6,17 +6,19 @@
 //! admitted against so activation against a different base is rejected
 //! with [`Error::StaleAdmission`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::capability::{CapabilitySet, EffectTable};
+use crate::capability::{CapabilityGrant, CapabilitySet, EffectTable};
 use crate::error::{Error, Result};
 use crate::ids::{BaseDigest, ModuleId, OverlayName};
 use crate::isolate::{Isolate, ResourceLimits};
-use crate::manifest::{compose, Base, ModuleStack, Overlay, OverlayManifest, Slot};
+use crate::manifest::{
+    compose, Base, DeclaredSlot, ModuleStack, Overlay, OverlayManifest, Slot, SlotInfo,
+};
 use crate::schema::compile_schema;
 
 /// Which admission check a [`CheckResult`] reports.
@@ -203,33 +205,120 @@ impl AdmittedOverlay {
     }
 }
 
-/// Effective per-layer capability sets for a composed `stack`: each
-/// module's grants (slot ∩ overlay-declared, from `compose`) filtered
-/// to effects registered in `effects`, with required capability ids
-/// taken from the effect specs (2.2).
+/// Effective per-layer capability sets for a composed `stack`: every
+/// slot-chain layer's and every helper layer's grants (slot ∩
+/// overlay-declared, from `compose`) filtered to effects registered in
+/// `effects`, with required capability ids taken from the effect specs
+/// (2.2), keyed by layer VM name so each layer in an extends chain
+/// keeps its own set.
 pub(crate) fn effective_layer_capabilities(
     stack: &ModuleStack,
     effects: &EffectTable,
-) -> BTreeMap<ModuleId, CapabilitySet> {
-    stack
-        .layer_grants_map()
-        .iter()
-        .map(|(module, grants)| {
-            (
-                module.clone(),
-                CapabilitySet::from_registered_grants(grants, effects),
-            )
-        })
-        .collect()
+) -> BTreeMap<String, CapabilitySet> {
+    let mut sets: BTreeMap<String, CapabilitySet> = BTreeMap::new();
+    for chain in stack.slot_chains().values() {
+        for layer in chain {
+            sets.insert(
+                layer.vm_name(),
+                CapabilitySet::from_registered_grants(&layer.grants, effects),
+            );
+        }
+    }
+    for helper in stack.helpers() {
+        sets.insert(
+            helper.vm_name(),
+            CapabilitySet::from_registered_grants(&helper.grants, effects),
+        );
+    }
+    sets
 }
 
-fn schema_check(manifest: &OverlayManifest, slot: &Slot) -> std::result::Result<(), String> {
+fn base_slot_info(slot: &Slot) -> SlotInfo {
+    SlotInfo {
+        id: slot.id.clone(),
+        input_schema: slot.input_schema.clone(),
+        output_schema: slot.output_schema.clone(),
+        grants: slot.grants.clone(),
+        budget_ceiling: slot.budget_ceiling,
+        parent_slot: None,
+        declared_by: None,
+    }
+}
+
+fn declared_slot_info(declared: &DeclaredSlot, declared_by: &OverlayName) -> SlotInfo {
+    SlotInfo {
+        id: declared.id.clone(),
+        input_schema: declared.input_schema.clone(),
+        output_schema: declared.output_schema.clone(),
+        grants: declared.grants.grants().to_vec(),
+        budget_ceiling: declared.budget,
+        parent_slot: declared.parent_slot.clone(),
+        declared_by: Some(declared_by.clone()),
+    }
+}
+
+/// Sub-slots declared by the currently active overlays, in activation
+/// order. `Runtime::submit` passes these so an overlay targeting (or
+/// parenting from) a declared sub-slot is admitted against the slot it
+/// will actually compose onto; the standalone [`admit`] passes none.
+fn active_declared_infos(active: &[Overlay]) -> BTreeMap<ModuleId, SlotInfo> {
+    let mut infos = BTreeMap::new();
+    for overlay in active {
+        for declared in &overlay.manifest.declares_slots {
+            infos.insert(
+                declared.id.clone(),
+                declared_slot_info(declared, &overlay.manifest.name),
+            );
+        }
+    }
+    infos
+}
+
+/// The slot `manifest` targets: a base slot, else a sub-slot declared
+/// by an active overlay.
+fn resolve_target_info(
+    base: &Base,
+    active_declared: &BTreeMap<ModuleId, SlotInfo>,
+    target: &ModuleId,
+) -> Option<SlotInfo> {
+    if let Some(slot) = base.slot(target) {
+        return Some(base_slot_info(slot));
+    }
+    active_declared.get(target).cloned()
+}
+
+/// Parent ceilings for declared sub-slots: every base slot plus every
+/// active declared slot, as `(grants, budget ceiling)`. Callers insert
+/// this manifest's own declarations sequentially, so a later declared
+/// slot may parent from an earlier one in the same manifest.
+fn parent_resolver(
+    base: &Base,
+    active_declared: &BTreeMap<ModuleId, SlotInfo>,
+) -> BTreeMap<ModuleId, (Vec<CapabilityGrant>, usize)> {
+    let mut parents: BTreeMap<ModuleId, (Vec<CapabilityGrant>, usize)> = base
+        .slots()
+        .values()
+        .map(|slot| (slot.id.clone(), (slot.grants.clone(), slot.budget_ceiling)))
+        .collect();
+    for info in active_declared.values() {
+        parents.insert(info.id.clone(), (info.grants.clone(), info.budget_ceiling));
+    }
+    parents
+}
+
+fn schema_check(
+    overlay: &Overlay,
+    target: &SlotInfo,
+    base: &Base,
+    active_declared: &BTreeMap<ModuleId, SlotInfo>,
+) -> std::result::Result<(), String> {
+    let manifest = &overlay.manifest;
     for (label, declared, expected) in [
-        ("input_schema", &manifest.input_schema, &slot.input_schema),
+        ("input_schema", &manifest.input_schema, &target.input_schema),
         (
             "output_schema",
             &manifest.output_schema,
-            &slot.output_schema,
+            &target.output_schema,
         ),
     ] {
         // Well-formed + internal references only; nothing is fetched.
@@ -238,38 +327,150 @@ fn schema_check(manifest: &OverlayManifest, slot: &Slot) -> std::result::Result<
             return Err(format!(
                 "overlay {label} does not exactly match slot '{}' {label} \
                  (declared {}, slot {})",
-                slot.id,
+                target.id,
                 serde_json::to_string(declared).unwrap_or_default(),
                 serde_json::to_string(expected).unwrap_or_default()
             ));
         }
     }
-    Ok(())
-}
-
-fn capability_check(manifest: &OverlayManifest, slot: &Slot) -> std::result::Result<(), String> {
-    for grant in &manifest.required_capabilities {
-        if !slot.grants.contains(grant) {
+    // Declared sub-slots (A3): ids must be fresh, an initial module
+    // must ship for each, and both schemas must compile (external
+    // `$ref`s rejected without any fetch, as for the target slot).
+    let mut seen: HashSet<&ModuleId> = HashSet::new();
+    for declared in &manifest.declares_slots {
+        if !seen.insert(&declared.id) {
             return Err(format!(
-                "overlay requires effect '{}' with constraint {} which is not granted \
-                 to slot '{}' (exact-match required)",
-                grant.effect,
-                serde_json::to_string(&grant.constraint).unwrap_or_default(),
-                slot.id
+                "declared slot '{}' is declared more than once in one manifest (duplicate slot)",
+                declared.id
             ));
+        }
+        if base.slot(&declared.id).is_some() || active_declared.contains_key(&declared.id) {
+            return Err(format!(
+                "declared slot '{}' collides with an existing slot (duplicate slot)",
+                declared.id
+            ));
+        }
+        if !overlay.modules.iter().any(|m| m.id == declared.id) {
+            return Err(format!(
+                "overlay '{}' provides no module for declared slot '{}'",
+                manifest.name, declared.id
+            ));
+        }
+        for (label, schema) in [
+            ("input_schema", &declared.input_schema),
+            ("output_schema", &declared.output_schema),
+        ] {
+            compile_schema(schema, &format!("declared slot '{}' {label}", declared.id))
+                .map_err(|error| error.to_string())?;
         }
     }
     Ok(())
 }
 
-fn budget_check(manifest: &OverlayManifest, slot: &Slot) -> std::result::Result<(), String> {
-    if let Some(requested) = manifest.budget {
-        if requested > slot.budget_ceiling {
+fn capability_check(
+    manifest: &OverlayManifest,
+    target: &SlotInfo,
+    base: &Base,
+    active_declared: &BTreeMap<ModuleId, SlotInfo>,
+) -> std::result::Result<(), String> {
+    for grant in &manifest.required_capabilities {
+        if !target.grants.contains(grant) {
             return Err(format!(
-                "requested budget {requested} exceeds slot '{}' budget ceiling {}",
-                slot.id, slot.budget_ceiling
+                "overlay requires effect '{}' with constraint {} which is not granted \
+                 to slot '{}' (exact-match required)",
+                grant.effect,
+                serde_json::to_string(&grant.constraint).unwrap_or_default(),
+                target.id
             ));
         }
+    }
+    // Declared sub-slots (A3, I2 attenuation): non-empty grants require
+    // an existing parent, and every grant must be an exact subset of
+    // the parent's grants — any escalation is a capability failure.
+    let mut parents = parent_resolver(base, active_declared);
+    for declared in &manifest.declares_slots {
+        match &declared.parent_slot {
+            None => {
+                if !declared.grants.is_empty() {
+                    return Err(format!(
+                        "declared slot '{}' declares grants {} but parent_slot is None: \
+                         a sub-slot with grants must attenuate from a parent slot \
+                         (missing/invalid parent_slot)",
+                        declared.id,
+                        serde_json::to_string(declared.grants.grants()).unwrap_or_default()
+                    ));
+                }
+            }
+            Some(parent_id) => {
+                if parent_id == &declared.id {
+                    return Err(format!(
+                        "declared slot '{}' cannot be its own parent slot (invalid parent_slot)",
+                        declared.id
+                    ));
+                }
+                let Some((parent_grants, _parent_budget)) = parents.get(parent_id) else {
+                    return Err(format!(
+                        "declared slot '{}' parent slot '{}' does not exist \
+                         (missing/invalid parent_slot)",
+                        declared.id, parent_id
+                    ));
+                };
+                for grant in declared.grants.grants() {
+                    if !parent_grants.contains(grant) {
+                        return Err(format!(
+                            "declared slot '{}' requests effect '{}' with constraint {} \
+                             which is not granted to parent slot '{}' \
+                             (capability escalation, exact-match required)",
+                            declared.id,
+                            grant.effect,
+                            serde_json::to_string(&grant.constraint).unwrap_or_default(),
+                            parent_id
+                        ));
+                    }
+                }
+            }
+        }
+        parents.insert(
+            declared.id.clone(),
+            (declared.grants.grants().to_vec(), declared.budget),
+        );
+    }
+    Ok(())
+}
+
+fn budget_check(
+    manifest: &OverlayManifest,
+    target: &SlotInfo,
+    base: &Base,
+    active_declared: &BTreeMap<ModuleId, SlotInfo>,
+) -> std::result::Result<(), String> {
+    if let Some(requested) = manifest.budget {
+        if requested > target.budget_ceiling {
+            return Err(format!(
+                "requested budget {requested} exceeds slot '{}' budget ceiling {}",
+                target.id, target.budget_ceiling
+            ));
+        }
+    }
+    // Declared sub-slots (A3): budget must not exceed the parent's
+    // ceiling. A parentless (grants-empty) declaration sets its own
+    // ceiling via its declared budget.
+    let mut parents = parent_resolver(base, active_declared);
+    for declared in &manifest.declares_slots {
+        if let Some(parent_id) = &declared.parent_slot {
+            if let Some((_grants, parent_budget)) = parents.get(parent_id) {
+                if declared.budget > *parent_budget {
+                    return Err(format!(
+                        "declared slot '{}' budget {} exceeds parent slot '{}' budget ceiling {}",
+                        declared.id, declared.budget, parent_id, parent_budget
+                    ));
+                }
+            }
+        }
+        parents.insert(
+            declared.id.clone(),
+            (declared.grants.grants().to_vec(), declared.budget),
+        );
     }
     Ok(())
 }
@@ -279,17 +480,23 @@ fn budget_check(manifest: &OverlayManifest, slot: &Slot) -> std::result::Result<
 /// shipped in the overlay; it is invoked with `null` input and fails
 /// the check if it errors or returns `false`. The generation is
 /// dropped without ever becoming current.
-fn run_declared_tests(
+async fn run_declared_tests(
     base: &Base,
     isolate: &dyn Isolate,
     effects: &EffectTable,
     limits: &ResourceLimits,
     overlay: &Overlay,
+    active_overlays: &[Overlay],
 ) -> std::result::Result<(), String> {
     if overlay.manifest.tests.is_empty() {
         return Ok(());
     }
-    let stack = compose(base, std::slice::from_ref(overlay))
+    // Compose on top of the active overlays: a test in an overlay that
+    // targets (or calls) a declared sub-slot must load the stack it
+    // will actually run in.
+    let mut candidates: Vec<Overlay> = active_overlays.to_vec();
+    candidates.push(overlay.clone());
+    let stack = compose(base, &candidates)
         .map_err(|error| format!("cannot compose throwaway test stack: {error}"))?;
     let layer_capabilities = effective_layer_capabilities(&stack, effects);
     let generation = isolate
@@ -299,11 +506,12 @@ fn run_declared_tests(
             limits.clone(),
             &layer_capabilities,
         )
+        .await
         .map_err(|error| format!("throwaway test generation failed to load: {error}"))?;
     for test in &overlay.manifest.tests {
         let module = ModuleId::new(test)
             .map_err(|error| format!("invalid declared test id '{test}': {error}"))?;
-        match generation.invoke(&module, json!(null)) {
+        match generation.invoke(&module, json!(null)).await {
             Ok(serde_json::Value::Bool(false)) => {
                 return Err(format!("declared test '{test}' returned false"));
             }
@@ -335,12 +543,33 @@ fn rejected(overlay: Overlay, checks: Vec<CheckResult>) -> AdmissionReport {
 /// test generation — pass a mock-effects table to run declared tests
 /// against mocks (`Runtime::submit` passes a stubbed fork of its
 /// registered table, so no real handler runs there).
-pub fn admit(
+///
+/// Standalone admission resolves the target and declared sub-slot
+/// parents against the base alone. An overlay that targets a sub-slot
+/// declared by another overlay must go through `Runtime::submit`,
+/// which admits against the active stack (`admit_with_active`).
+pub async fn admit(
     base: &Base,
     isolate: &dyn Isolate,
     effects: &EffectTable,
     limits: &ResourceLimits,
     overlay: Overlay,
+) -> AdmissionReport {
+    admit_with_active(base, isolate, effects, limits, overlay, &[]).await
+}
+
+/// Admission against `base` plus the currently active overlays (the
+/// `Runtime::submit` path): the target slot and declared sub-slot
+/// parents may name base slots or sub-slots declared by active
+/// overlays, checked against those slots' schemas, grants, and budget
+/// ceilings exactly as for base slots.
+pub(crate) async fn admit_with_active(
+    base: &Base,
+    isolate: &dyn Isolate,
+    effects: &EffectTable,
+    limits: &ResourceLimits,
+    overlay: Overlay,
+    active_overlays: &[Overlay],
 ) -> AdmissionReport {
     let manifest = &overlay.manifest;
 
@@ -350,19 +579,16 @@ pub fn admit(
             vec![CheckResult::fail(CheckKind::Schema, error.to_string())],
         );
     }
-    if let Some(target) = &manifest.extends {
-        let reason = format!(
-            "{}: overlay '{}' extends slot '{target}'; v0.0.1 implements replaces only",
-            Error::ExtendsUnsupported,
-            manifest.name
-        );
+    // `clay:prev` is only legal in an extends layer's slot module:
+    // reject replaces overlays (and extends helpers) importing it at
+    // admission, before any check runs against a test stack.
+    if let Some(module) = crate::manifest::invalid_prev_import(&overlay) {
+        let reason = Error::InvalidPrevImport { module }.to_string();
         return rejected(overlay, vec![CheckResult::fail(CheckKind::Schema, reason)]);
     }
-    let target = manifest
-        .replaces
-        .clone()
-        .expect("validate() guarantees exactly one of replaces/extends");
-    let Some(slot) = base.slot(&target) else {
+    let target = manifest.target().slot().clone();
+    let active_declared = active_declared_infos(active_overlays);
+    let Some(target_info) = resolve_target_info(base, &active_declared, &target) else {
         return rejected(
             overlay,
             vec![CheckResult::fail(
@@ -373,28 +599,28 @@ pub fn admit(
     };
 
     let mut checks = Vec::with_capacity(4);
-    match schema_check(manifest, slot) {
+    match schema_check(&overlay, &target_info, base, &active_declared) {
         Ok(()) => checks.push(CheckResult::pass(CheckKind::Schema)),
         Err(reason) => {
             checks.push(CheckResult::fail(CheckKind::Schema, reason));
             return rejected(overlay, checks);
         }
     }
-    match capability_check(manifest, slot) {
+    match capability_check(manifest, &target_info, base, &active_declared) {
         Ok(()) => checks.push(CheckResult::pass(CheckKind::Capability)),
         Err(reason) => {
             checks.push(CheckResult::fail(CheckKind::Capability, reason));
             return rejected(overlay, checks);
         }
     }
-    match budget_check(manifest, slot) {
+    match budget_check(manifest, &target_info, base, &active_declared) {
         Ok(()) => checks.push(CheckResult::pass(CheckKind::Budget)),
         Err(reason) => {
             checks.push(CheckResult::fail(CheckKind::Budget, reason));
             return rejected(overlay, checks);
         }
     }
-    match run_declared_tests(base, isolate, effects, limits, &overlay) {
+    match run_declared_tests(base, isolate, effects, limits, &overlay, active_overlays).await {
         Ok(()) => checks.push(CheckResult::pass(CheckKind::Tests)),
         Err(reason) => {
             checks.push(CheckResult::fail(CheckKind::Tests, reason));

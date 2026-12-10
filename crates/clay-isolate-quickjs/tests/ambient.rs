@@ -9,16 +9,18 @@ use serde_json::json;
 
 use common::{default_limits, module_id, stack};
 
-fn load_main(source: &str) -> Result<std::sync::Arc<dyn Generation>, Error> {
-    QuickJsIsolate::new().load(
-        stack(&[("main", source)]),
-        EffectTable::new(100),
-        default_limits(),
-    )
+async fn load_main(source: &str) -> Result<std::sync::Arc<dyn Generation>, Error> {
+    QuickJsIsolate::new()
+        .load(
+            stack(&[("main", source)]),
+            EffectTable::new(100),
+            default_limits(),
+        )
+        .await
 }
 
-#[test]
-fn ambient_globals_are_undefined() {
+#[tokio::test(flavor = "current_thread")]
+async fn ambient_globals_are_undefined() {
     let generation = load_main(
         "export default function main(input, effects) {\
             return {\
@@ -35,8 +37,12 @@ fn ambient_globals_are_undefined() {
             };\
          }",
     )
+    .await
     .unwrap();
-    let result = generation.invoke(&module_id("main"), json!(null)).unwrap();
+    let result = generation
+        .invoke(&module_id("main"), json!(null))
+        .await
+        .unwrap();
     for name in [
         "require",
         "fetch",
@@ -56,8 +62,8 @@ fn ambient_globals_are_undefined() {
     }
 }
 
-#[test]
-fn eval_and_function_constructor_throw() {
+#[tokio::test(flavor = "current_thread")]
+async fn eval_and_function_constructor_throw() {
     let generation = load_main(
         "export default function main(input, effects) {\
             const outcomes = [];\
@@ -67,26 +73,32 @@ fn eval_and_function_constructor_throw() {
             return outcomes;\
          }",
     )
+    .await
     .unwrap();
     assert_eq!(
-        generation.invoke(&module_id("main"), json!(null)).unwrap(),
+        generation
+            .invoke(&module_id("main"), json!(null))
+            .await
+            .unwrap(),
         json!(["threw", "threw", "threw"])
     );
 }
 
-#[test]
-fn uncaught_eval_fails_invoke() {
+#[tokio::test(flavor = "current_thread")]
+async fn uncaught_eval_fails_invoke() {
     let generation =
         load_main("export default function main(input, effects) { return eval(\"1 + 1\"); }")
+            .await
             .unwrap();
     let error = generation
         .invoke(&module_id("main"), json!(null))
+        .await
         .unwrap_err();
     assert!(matches!(error, Error::InvokeFailed(_)), "got {error:?}");
 }
 
-#[test]
-fn forbidden_import_specifiers_fail_load() {
+#[tokio::test(flavor = "current_thread")]
+async fn forbidden_import_specifiers_fail_load() {
     let cases: &[(&str, &str)] = &[
         ("fs", "import \"fs\";"),
         ("node:fs", "import \"node:fs\";"),
@@ -99,7 +111,8 @@ fn forbidden_import_specifiers_fail_load() {
         ("bare package", "import \"some-package\";"),
         ("missing relative", "import \"./missing\";"),
         ("typescript", "import \"./helper.ts\";"),
-        ("clay:prev", "import prev from \"clay:prev\";"),
+        // `clay:prev` from a base module is rejected earlier, at
+        // compose time (InvalidPrevImport) — covered in extends.rs.
         (
             "data url",
             "import \"data:text/javascript,export default 1\";",
@@ -107,7 +120,7 @@ fn forbidden_import_specifiers_fail_load() {
     ];
     for (label, import_line) in cases {
         let source = format!("{import_line}\nexport default function main() {{ return 1; }}");
-        let result = load_main(&source);
+        let result = load_main(&source).await;
         assert!(
             matches!(result, Err(Error::LoadFailed(_))),
             "case {label}: expected LoadFailed",
@@ -115,18 +128,18 @@ fn forbidden_import_specifiers_fail_load() {
     }
 }
 
-#[test]
-fn dynamic_import_of_external_module_fails_load() {
+#[tokio::test(flavor = "current_thread")]
+async fn dynamic_import_of_external_module_fails_load() {
     let result =
-        load_main("await import(\"node:fs\");\nexport default function main() { return 1; }");
+        load_main("await import(\"node:fs\");\nexport default function main() { return 1; }").await;
     assert!(
         matches!(result, Err(Error::LoadFailed(_))),
         "expected LoadFailed"
     );
 }
 
-#[test]
-fn file_and_node_imports_fail_even_when_stack_has_similar_names() {
+#[tokio::test(flavor = "current_thread")]
+async fn file_and_node_imports_fail_even_when_stack_has_similar_names() {
     // A stack module named `fs` may be imported by exact id, but the
     // `node:` scheme and relative escapes stay rejected.
     let generation = QuickJsIsolate::new()
@@ -142,9 +155,13 @@ fn file_and_node_imports_fail_even_when_stack_has_similar_names() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     assert_eq!(
-        generation.invoke(&module_id("main"), json!(null)).unwrap(),
+        generation
+            .invoke(&module_id("main"), json!(null))
+            .await
+            .unwrap(),
         json!("stack-fs")
     );
 }

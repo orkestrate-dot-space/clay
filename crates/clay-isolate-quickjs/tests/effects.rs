@@ -12,8 +12,8 @@ use serde_json::json;
 
 use common::{default_limits, echo_capabilities, echo_table, grant, module_id, stack};
 
-#[test]
-fn js_effect_call_round_trips_and_is_logged() {
+#[tokio::test(flavor = "current_thread")]
+async fn js_effect_call_round_trips_and_is_logged() {
     let main = module_id("main");
     let table = echo_table(100);
     let isolate = QuickJsIsolate::new().with_module_capabilities(main.clone(), echo_capabilities());
@@ -21,23 +21,24 @@ fn js_effect_call_round_trips_and_is_logged() {
         .load(
             stack(&[(
                 "main",
-                "export default function main(input, effects) { return effects.echo(input); }",
+                "export default async function main(input, effects) { return await effects.echo(input); }",
             )]),
             table.clone(),
             default_limits(),
         )
+        .await
         .unwrap();
     let value = json!({"a": [1, 2], "b": "x"});
     assert_eq!(
-        generation.invoke(&main, value).unwrap(),
+        generation.invoke(&main, value).await.unwrap(),
         json!({"a": [1, 2], "b": "x"})
     );
     assert_eq!(table.call_count(), 1);
     assert_eq!(table.call_log()[0].effect, EffectName::new("echo").unwrap());
 }
 
-#[test]
-fn handler_error_is_thrown_into_js_with_clay_message() {
+#[tokio::test(flavor = "current_thread")]
+async fn handler_error_is_thrown_into_js_with_clay_message() {
     let main = module_id("main");
     let table = EffectTable::new(100);
     table
@@ -57,31 +58,32 @@ fn handler_error_is_thrown_into_js_with_clay_message() {
         .load(
             stack(&[(
                 "main",
-                "export default function main(input, effects) {\
-                    try { return effects.echo(input); }\
+                "export default async function main(input, effects) {\
+                    try { return await effects.echo(input); }\
                     catch (e) { return { message: e.message }; }\
                  }",
             )]),
             table,
             default_limits(),
         )
+        .await
         .unwrap();
-    let result = generation.invoke(&main, json!(1)).unwrap();
+    let result = generation.invoke(&main, json!(1)).await.unwrap();
     assert!(
         result["message"].as_str().unwrap().contains("handler boom"),
         "got {result}"
     );
 }
 
-#[test]
-fn effects_object_is_frozen_null_prototype_and_immutable() {
+#[tokio::test(flavor = "current_thread")]
+async fn effects_object_is_frozen_null_prototype_and_immutable() {
     let main = module_id("main");
     let isolate = QuickJsIsolate::new().with_module_capabilities(main.clone(), echo_capabilities());
     let generation = isolate
         .load(
             stack(&[(
                 "main",
-                "export default function main(input, effects) {\
+                "export default async function main(input, effects) {\
                     const checks = {};\
                     checks.isFrozen = Object.isFrozen(effects);\
                     checks.protoIsNull = Object.getPrototypeOf(effects) === null;\
@@ -91,15 +93,16 @@ fn effects_object_is_frozen_null_prototype_and_immutable() {
                     catch (e) { checks.addThrew = true; }\
                     try { delete effects.echo; checks.deleteThrew = false; }\
                     catch (e) { checks.deleteThrew = true; }\
-                    checks.stillWorks = effects.echo(input);\
+                    checks.stillWorks = await effects.echo(input);\
                     return checks;\
                  }",
             )]),
             echo_table(100),
             default_limits(),
         )
+        .await
         .unwrap();
-    let result = generation.invoke(&main, json!("original")).unwrap();
+    let result = generation.invoke(&main, json!("original")).await.unwrap();
     assert_eq!(
         result,
         json!({
@@ -113,8 +116,8 @@ fn effects_object_is_frozen_null_prototype_and_immutable() {
     );
 }
 
-#[test]
-fn layer_without_grant_cannot_see_or_call_effect() {
+#[tokio::test(flavor = "current_thread")]
+async fn layer_without_grant_cannot_see_or_call_effect() {
     let main = module_id("main");
     let table = echo_table(100);
     // No module capabilities configured at all.
@@ -123,7 +126,7 @@ fn layer_without_grant_cannot_see_or_call_effect() {
         .load(
             stack(&[(
                 "main",
-                "export default function main(input, effects) {\
+                "export default async function main(input, effects) {\
                     const out = {\
                         hasEcho: \"echo\" in effects,\
                         typeofEcho: typeof effects.echo,\
@@ -137,8 +140,9 @@ fn layer_without_grant_cannot_see_or_call_effect() {
             table.clone(),
             default_limits(),
         )
+        .await
         .unwrap();
-    let result = generation.invoke(&main, json!(1)).unwrap();
+    let result = generation.invoke(&main, json!(1)).await.unwrap();
     assert_eq!(
         result,
         json!({
@@ -151,8 +155,8 @@ fn layer_without_grant_cannot_see_or_call_effect() {
     assert_eq!(table.call_count(), 0);
 }
 
-#[test]
-fn grant_without_required_capability_is_denied_by_effect_table() {
+#[tokio::test(flavor = "current_thread")]
+async fn grant_without_required_capability_is_denied_by_effect_table() {
     let main = module_id("main");
     let table = echo_table(100);
     // Grant present (so `echo` is visible) but the capability the
@@ -167,16 +171,17 @@ fn grant_without_required_capability_is_denied_by_effect_table() {
         .load(
             stack(&[(
                 "main",
-                "export default function main(input, effects) {\
-                    try { return effects.echo(input); }\
+                "export default async function main(input, effects) {\
+                    try { return await effects.echo(input); }\
                     catch (e) { return { message: e.message }; }\
                  }",
             )]),
             table.clone(),
             default_limits(),
         )
+        .await
         .unwrap();
-    let result = generation.invoke(&main, json!(1)).unwrap();
+    let result = generation.invoke(&main, json!(1)).await.unwrap();
     assert!(
         result["message"]
             .as_str()
@@ -187,8 +192,8 @@ fn grant_without_required_capability_is_denied_by_effect_table() {
     assert_eq!(table.call_count(), 0);
 }
 
-#[test]
-fn unregistered_effect_is_denied_by_effect_table() {
+#[tokio::test(flavor = "current_thread")]
+async fn unregistered_effect_is_denied_by_effect_table() {
     let main = module_id("main");
     let isolate = QuickJsIsolate::new()
         .with_module_capabilities(main.clone(), grant("ghost", "ghost-cap", json!(null)));
@@ -196,16 +201,17 @@ fn unregistered_effect_is_denied_by_effect_table() {
         .load(
             stack(&[(
                 "main",
-                "export default function main(input, effects) {\
-                    try { return effects.ghost(input); }\
+                "export default async function main(input, effects) {\
+                    try { return await effects.ghost(input); }\
                     catch (e) { return { message: e.message }; }\
                  }",
             )]),
             echo_table(100),
             default_limits(),
         )
+        .await
         .unwrap();
-    let result = generation.invoke(&main, json!(1)).unwrap();
+    let result = generation.invoke(&main, json!(1)).await.unwrap();
     assert!(
         result["message"]
             .as_str()
@@ -215,10 +221,10 @@ fn unregistered_effect_is_denied_by_effect_table() {
     );
 }
 
-#[test]
-fn second_layer_cannot_use_another_layers_effect_through_helper() {
+#[tokio::test(flavor = "current_thread")]
+async fn second_layer_cannot_use_another_layers_effect_through_helper() {
     let helper_call_echo =
-        "export function callEcho(effects, input) { return effects.echo(input); }";
+        "export async function callEcho(effects, input) { return await effects.echo(input); }";
     let a = module_id("a");
     let b = module_id("b");
     let isolate = QuickJsIsolate::new()
@@ -230,13 +236,13 @@ fn second_layer_cannot_use_another_layers_effect_through_helper() {
                 (
                     "a",
                     "import { callEcho } from \"./helper\";\n\
-                     export default function main(input, effects) { return callEcho(effects, input); }",
+                     export default async function main(input, effects) { return await callEcho(effects, input); }",
                 ),
                 (
                     "b",
                     "import { callEcho } from \"./helper\";\n\
-                     export default function main(input, effects) {\
-                        try { return callEcho(effects, input); }\
+                     export default async function main(input, effects) {\
+                        try { return await callEcho(effects, input); }\
                         catch (e) { return { denied: e.message }; }\
                      }",
                 ),
@@ -244,17 +250,17 @@ fn second_layer_cannot_use_another_layers_effect_through_helper() {
             ]),
             echo_table(100),
             default_limits(),
-        )
+        ).await
         .unwrap();
 
     // Layer `a` holds the grant: the helper can use it.
     assert_eq!(
-        generation.invoke(&a, json!("via-a")).unwrap(),
+        generation.invoke(&a, json!("via-a")).await.unwrap(),
         json!("via-a")
     );
     // Layer `b` (same generation) has no grant: its own effects object
     // offers no `echo`, so the same helper call fails.
-    let denied = generation.invoke(&b, json!("via-b")).unwrap();
+    let denied = generation.invoke(&b, json!("via-b")).await.unwrap();
     assert!(
         denied["denied"]
             .as_str()

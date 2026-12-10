@@ -6,6 +6,8 @@
 //! constraint, and the per-run budget before the handler runs.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -142,17 +144,119 @@ impl EffectSpec {
     }
 }
 
-/// A synchronous effect implementation — the only code with real authority.
+/// A boxed, `Send` future: the executor-agnostic async return type
+/// used across the substrate traits (no `async fn` in traits, so the
+/// traits stay dyn-compatible and clay-core stays executor-free).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// An effect implementation — the only code with real authority.
+///
+/// `call` is async (via [`BoxFuture`]): a handler may await on its own
+/// host resources (a pending network/DB future, a re-entrant
+/// `Runtime::invoke`, …) before producing its JSON result.
 pub trait EffectHandler: Send + Sync + 'static {
-    fn handle(&self, input: Value) -> Result<Value>;
+    fn call(&self, input: Value) -> BoxFuture<'_, Result<Value>>;
 }
+
+/// Synchronous-handler adapter: wraps a plain
+/// `Fn(Value) -> Result<Value>` closure as an [`EffectHandler`].
+/// Plain closures (and function pointers) get the same adaptation
+/// automatically via the blanket impl below, so synchronous handlers
+/// stay ergonomic (`Arc::new(|input| …)`); this named wrapper is for
+/// call sites that prefer an explicit type.
+pub struct SyncEffectHandler<F>(pub F);
+
+impl<F> SyncEffectHandler<F> {
+    pub fn new(handler: F) -> Self {
+        Self(handler)
+    }
+}
+
+impl<F> EffectHandler for SyncEffectHandler<F>
+where
+    F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
+{
+    fn call(&self, input: Value) -> BoxFuture<'_, Result<Value>> {
+        let handler = &self.0;
+        Box::pin(async move { handler(input) })
+    }
+}
+
+/// Alias for [`SyncEffectHandler`].
+pub type FnHandler<F> = SyncEffectHandler<F>;
+
+/// Alias for [`SyncEffectHandler`].
+pub type SyncFnHandler<F> = SyncEffectHandler<F>;
 
 impl<F> EffectHandler for F
 where
     F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
 {
-    fn handle(&self, input: Value) -> Result<Value> {
-        self(input)
+    fn call(&self, input: Value) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async move { self(input) })
+    }
+}
+
+/// Explicit asynchronous-handler wrapper: `F` returns the handler's
+/// future (typically an `async move` block).
+pub struct AsyncEffectHandler<F>(pub F);
+
+impl<F> AsyncEffectHandler<F> {
+    pub fn new(handler: F) -> Self {
+        Self(handler)
+    }
+}
+
+impl<F, Fut> EffectHandler for AsyncEffectHandler<F>
+where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value>> + Send + 'static,
+{
+    fn call(&self, input: Value) -> BoxFuture<'_, Result<Value>> {
+        Box::pin((self.0)(input))
+    }
+}
+
+/// Wrap a synchronous closure as an [`EffectHandler`].
+pub fn sync_effect_handler<F>(handler: F) -> Arc<dyn EffectHandler>
+where
+    F: Fn(Value) -> Result<Value> + Send + Sync + 'static,
+{
+    Arc::new(FnHandler::new(handler))
+}
+
+/// Wrap an async closure (returning a future) as an [`EffectHandler`].
+pub fn async_effect_handler<F, Fut>(handler: F) -> Arc<dyn EffectHandler>
+where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value>> + Send + 'static,
+{
+    Arc::new(AsyncEffectHandler::new(handler))
+}
+
+/// std-only `block_on` for tests (single future, thread park/unpark
+/// waker; no executor dependency). Futures that need a real executor
+/// (timers, spawning) require the host's runtime instead.
+#[cfg(any(test, feature = "testing"))]
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct ThreadParker(std::thread::Thread);
+
+    impl Wake for ThreadParker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let mut future = Box::pin(future);
+    let waker = Waker::from(Arc::new(ThreadParker(std::thread::current())));
+    let mut context = Context::from_waker(&waker);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => std::thread::park(),
+        }
     }
 }
 
@@ -242,7 +346,8 @@ impl EffectTable {
     /// Calls that pass the capability/constraint/budget gates are counted
     /// and logged before the handler runs (including handlers that then
     /// return an error). Denied calls are neither counted nor logged.
-    pub fn call(
+    /// No lock is held across the handler's `.await`.
+    pub async fn call(
         &self,
         caller: &CapabilitySet,
         effect: &EffectName,
@@ -299,7 +404,7 @@ impl EffectTable {
             });
         }
 
-        handler.handle(input)
+        handler.call(input).await
     }
 
     /// Number of calls that passed all gates in this run.
@@ -431,153 +536,189 @@ mod tests {
 
     #[test]
     fn missing_capability_is_denied() {
-        let table = echo_table(100);
-        let effect = EffectName::new("echo").unwrap();
-        // No capability at all.
-        let caller = CapabilitySet::empty().with_grant(CapabilityGrant::new(
-            effect.clone(),
-            json!({"prefix": "hi"}),
-        ));
-        assert!(matches!(
-            table.call(&caller, &effect, &json!({"prefix": "hi"}), json!(1)),
-            Err(Error::CapabilityDenied { .. })
-        ));
-        // Capability held, but no grant for the effect.
-        let caller = CapabilitySet::empty().with_capability(CapabilityId::new("echo-cap").unwrap());
-        assert!(matches!(
-            table.call(&caller, &effect, &json!({"prefix": "hi"}), json!(1)),
-            Err(Error::CapabilityDenied { .. })
-        ));
-        assert_eq!(table.call_count(), 0);
+        block_on(async {
+            let table = echo_table(100);
+            let effect = EffectName::new("echo").unwrap();
+            // No capability at all.
+            let caller = CapabilitySet::empty().with_grant(CapabilityGrant::new(
+                effect.clone(),
+                json!({"prefix": "hi"}),
+            ));
+            assert!(matches!(
+                table
+                    .call(&caller, &effect, &json!({"prefix": "hi"}), json!(1))
+                    .await,
+                Err(Error::CapabilityDenied { .. })
+            ));
+            // Capability held, but no grant for the effect.
+            let caller =
+                CapabilitySet::empty().with_capability(CapabilityId::new("echo-cap").unwrap());
+            assert!(matches!(
+                table
+                    .call(&caller, &effect, &json!({"prefix": "hi"}), json!(1))
+                    .await,
+                Err(Error::CapabilityDenied { .. })
+            ));
+            assert_eq!(table.call_count(), 0);
+        });
     }
 
     #[test]
     fn constraint_mismatch_is_denied() {
-        let table = echo_table(100);
-        let effect = EffectName::new("echo").unwrap();
-        assert!(matches!(
-            table.call(
-                &authorized_caller(),
-                &effect,
-                &json!({"prefix": "bye"}),
-                json!(1)
-            ),
-            Err(Error::ConstraintMismatch { .. })
-        ));
-        assert_eq!(table.call_count(), 0);
+        block_on(async {
+            let table = echo_table(100);
+            let effect = EffectName::new("echo").unwrap();
+            assert!(matches!(
+                table
+                    .call(
+                        &authorized_caller(),
+                        &effect,
+                        &json!({"prefix": "bye"}),
+                        json!(1)
+                    )
+                    .await,
+                Err(Error::ConstraintMismatch { .. })
+            ));
+            assert_eq!(table.call_count(), 0);
+        });
     }
 
     #[test]
     fn call_within_budget_succeeds_and_is_logged() {
-        let table = echo_table(100);
-        let effect = EffectName::new("echo").unwrap();
-        let result = table
-            .call(
-                &authorized_caller(),
-                &effect,
-                &json!({"prefix": "hi"}),
-                json!({"a": 1}),
-            )
-            .unwrap();
-        assert_eq!(result, json!({"a": 1}));
-        assert_eq!(table.call_count(), 1);
-        assert_eq!(
-            table.call_log(),
-            vec![CallLogEntry {
-                seq: 1,
-                effect: effect.clone()
-            }]
-        );
+        block_on(async {
+            let table = echo_table(100);
+            let effect = EffectName::new("echo").unwrap();
+            let result = table
+                .call(
+                    &authorized_caller(),
+                    &effect,
+                    &json!({"prefix": "hi"}),
+                    json!({"a": 1}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result, json!({"a": 1}));
+            assert_eq!(table.call_count(), 1);
+            assert_eq!(
+                table.call_log(),
+                vec![CallLogEntry {
+                    seq: 1,
+                    effect: effect.clone()
+                }]
+            );
+        });
     }
 
     #[test]
     fn call_beyond_budget_is_denied() {
-        let table = echo_table(100);
-        let effect = EffectName::new("echo").unwrap();
-        let caller = authorized_caller();
-        for _ in 0..100 {
-            table
-                .call(&caller, &effect, &json!({"prefix": "hi"}), json!(null))
-                .unwrap();
-        }
-        assert!(matches!(
-            table.call(&caller, &effect, &json!({"prefix": "hi"}), json!(null)),
-            Err(Error::BudgetExhausted { limit: 100 })
-        ));
-        assert_eq!(table.call_count(), 100);
-        assert_eq!(table.call_log().len(), 100);
+        block_on(async {
+            let table = echo_table(100);
+            let effect = EffectName::new("echo").unwrap();
+            let caller = authorized_caller();
+            for _ in 0..100 {
+                table
+                    .call(&caller, &effect, &json!({"prefix": "hi"}), json!(null))
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(
+                table
+                    .call(&caller, &effect, &json!({"prefix": "hi"}), json!(null))
+                    .await,
+                Err(Error::BudgetExhausted { limit: 100 })
+            ));
+            assert_eq!(table.call_count(), 100);
+            assert_eq!(table.call_log().len(), 100);
+        });
     }
 
     #[test]
     fn unknown_effect_and_duplicate_registration_are_errors() {
-        let table = echo_table(10);
-        let effect = EffectName::new("nope").unwrap();
-        assert!(matches!(
-            table.call(&authorized_caller(), &effect, &json!(null), json!(null)),
-            Err(Error::UnknownEffect(_))
-        ));
-        assert!(matches!(
-            table.register(echo_spec(), Arc::new(|input: Value| Ok(input))),
-            Err(Error::DuplicateEffect(_))
-        ));
+        block_on(async {
+            let table = echo_table(10);
+            let effect = EffectName::new("nope").unwrap();
+            assert!(matches!(
+                table
+                    .call(&authorized_caller(), &effect, &json!(null), json!(null))
+                    .await,
+                Err(Error::UnknownEffect(_))
+            ));
+            assert!(matches!(
+                table.register(echo_spec(), Arc::new(|input: Value| Ok(input))),
+                Err(Error::DuplicateEffect(_))
+            ));
+        });
     }
 
     #[test]
     fn clones_share_budget_and_log() {
-        let table = echo_table(1);
-        let clone = table.clone();
-        let effect = EffectName::new("echo").unwrap();
-        let caller = authorized_caller();
-        clone
-            .call(&caller, &effect, &json!({"prefix": "hi"}), json!(1))
-            .unwrap();
-        assert!(matches!(
-            table.call(&caller, &effect, &json!({"prefix": "hi"}), json!(1)),
-            Err(Error::BudgetExhausted { .. })
-        ));
-        assert_eq!(table.call_log().len(), 1);
+        block_on(async {
+            let table = echo_table(1);
+            let clone = table.clone();
+            let effect = EffectName::new("echo").unwrap();
+            let caller = authorized_caller();
+            clone
+                .call(&caller, &effect, &json!({"prefix": "hi"}), json!(1))
+                .await
+                .unwrap();
+            assert!(matches!(
+                table
+                    .call(&caller, &effect, &json!({"prefix": "hi"}), json!(1))
+                    .await,
+                Err(Error::BudgetExhausted { .. })
+            ));
+            assert_eq!(table.call_log().len(), 1);
+        });
     }
 
     #[test]
     fn forks_have_fresh_state_and_their_own_budget() {
-        let table = echo_table(100);
-        let effect = EffectName::new("echo").unwrap();
-        let caller = authorized_caller();
-        let fork = table.fork_with_budget(1);
-        fork.call(&caller, &effect, &json!({"prefix": "hi"}), json!(1))
-            .unwrap();
-        assert!(matches!(
-            fork.call(&caller, &effect, &json!({"prefix": "hi"}), json!(2)),
-            Err(Error::BudgetExhausted { limit: 1 })
-        ));
-        // The original table's counter and log are untouched.
-        assert_eq!(table.call_count(), 0);
-        assert_eq!(fork.call_count(), 1);
-        assert_eq!(fork.budget(), 1);
-        assert_eq!(table.fork().budget(), 100);
+        block_on(async {
+            let table = echo_table(100);
+            let effect = EffectName::new("echo").unwrap();
+            let caller = authorized_caller();
+            let fork = table.fork_with_budget(1);
+            fork.call(&caller, &effect, &json!({"prefix": "hi"}), json!(1))
+                .await
+                .unwrap();
+            assert!(matches!(
+                fork.call(&caller, &effect, &json!({"prefix": "hi"}), json!(2))
+                    .await,
+                Err(Error::BudgetExhausted { limit: 1 })
+            ));
+            // The original table's counter and log are untouched.
+            assert_eq!(table.call_count(), 0);
+            assert_eq!(fork.call_count(), 1);
+            assert_eq!(fork.budget(), 1);
+            assert_eq!(table.fork().budget(), 100);
+        });
     }
 
     #[test]
     fn mock_fork_stubs_handlers_but_keeps_specs() {
-        let table = echo_table(100);
-        let mock = table.mock_fork();
-        assert_eq!(mock.specs(), table.specs());
-        let effect = EffectName::new("echo").unwrap();
-        let caller = authorized_caller();
-        assert_eq!(
-            mock.call(&caller, &effect, &json!({"prefix": "hi"}), json!({"x": 1}))
-                .unwrap(),
-            json!(null)
-        );
-        // The real handler is unaffected by calls through the mock fork.
-        assert_eq!(
-            table
-                .call(&caller, &effect, &json!({"prefix": "hi"}), json!({"x": 1}))
-                .unwrap(),
-            json!({"x": 1})
-        );
-        assert_eq!(mock.call_count(), 1);
-        assert_eq!(table.call_count(), 1);
+        block_on(async {
+            let table = echo_table(100);
+            let mock = table.mock_fork();
+            assert_eq!(mock.specs(), table.specs());
+            let effect = EffectName::new("echo").unwrap();
+            let caller = authorized_caller();
+            assert_eq!(
+                mock.call(&caller, &effect, &json!({"prefix": "hi"}), json!({"x": 1}))
+                    .await
+                    .unwrap(),
+                json!(null)
+            );
+            // The real handler is unaffected by calls through the mock fork.
+            assert_eq!(
+                table
+                    .call(&caller, &effect, &json!({"prefix": "hi"}), json!({"x": 1}))
+                    .await
+                    .unwrap(),
+                json!({"x": 1})
+            );
+            assert_eq!(mock.call_count(), 1);
+            assert_eq!(table.call_count(), 1);
+        });
     }
 
     #[test]

@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 /// `policy` slot source: validate, record, execute.
 pub const POLICY_JS: &str = r##"
-export default function main(input, effects) {
+export default async function main(input, effects) {
   if (!input || typeof input.cmd !== "string" || input.cmd.length === 0) {
     throw new Error("policy: input.cmd must be a non-empty string");
   }
@@ -27,9 +27,9 @@ export default function main(input, effects) {
   if (!Array.isArray(args) || !args.every((a) => typeof a === "string")) {
     throw new Error("policy: input.args must be an array of strings");
   }
-  effects.put({ key: "last_cmd", value: input.cmd });
-  const result = effects.exec({ cmd: input.cmd, args: args });
-  effects.put({ key: "last_exit_code", value: result.exit_code });
+  await effects.put({ key: "last_cmd", value: input.cmd });
+  const result = await effects.exec({ cmd: input.cmd, args: args });
+  await effects.put({ key: "last_exit_code", value: result.exit_code });
   return result;
 }
 "##;

@@ -10,3 +10,6 @@ clay-core = { path = "../../crates/clay-core" }
 clay-isolate-quickjs = { path = "../../crates/clay-isolate-quickjs" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Host executor for the async Runtime/isolate APIs (current-thread
+# runtime in main; the CLI commands run sequentially).
+tokio = { version = "1", features = ["rt", "time"] }

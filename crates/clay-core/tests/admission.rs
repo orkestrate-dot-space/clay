@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use clay_core::{
-    admit, AdmissionOutcome, Base, BaseDigest, CapabilityGrant, CapabilityId, CapabilitySet,
-    CheckKind, CheckOutcome, EffectName, EffectSpec, EffectTable, Error, MockIsolate, Module,
-    ModuleId, Overlay, OverlayManifest, OverlayName, ResourceLimits, RollbackClass, Slot, Version,
+    admit, block_on, AdmissionOutcome, Base, BaseDigest, CapabilityGrant, CapabilityId,
+    CapabilitySet, CheckKind, CheckOutcome, EffectName, EffectSpec, EffectTable, Error,
+    MockIsolate, Module, ModuleId, Overlay, OverlayManifest, OverlayName, ResourceLimits,
+    RollbackClass, Slot, Version,
 };
 use serde_json::{json, Value};
 
@@ -113,7 +114,7 @@ fn overlay(
     Overlay::new(builder.build().unwrap(), modules)
 }
 
-fn admit_overlay(
+async fn admit_overlay(
     base: &Base,
     isolate: &MockIsolate,
     overlay: Overlay,
@@ -125,6 +126,7 @@ fn admit_overlay(
         &ResourceLimits::default(),
         overlay,
     )
+    .await
 }
 
 fn failed_reason(report: &clay_core::AdmissionReport, kind: CheckKind) -> String {
@@ -140,278 +142,346 @@ fn failed_reason(report: &clay_core::AdmissionReport, kind: CheckKind) -> String
 
 #[test]
 fn different_output_schema_is_rejected_at_admission() {
-    let base = base();
-    let mut overlay = overlay("main/bad-schema", vec![echo_grant()], None, &[], &[]);
-    overlay.manifest.output_schema = json!({"type": "number"});
+    block_on(async {
+        let base = base();
+        let mut overlay = overlay("main/bad-schema", vec![echo_grant()], None, &[], &[]);
+        overlay.manifest.output_schema = json!({"type": "number"});
 
-    let report = admit_overlay(&base, &isolate(), overlay);
-    assert_eq!(report.outcome, AdmissionOutcome::Rejected);
-    assert!(report.admitted.is_none());
-    let reason = failed_reason(&report, CheckKind::Schema);
-    assert!(reason.contains("output_schema"), "reason: {reason}");
-    assert!(reason.contains("exactly match"), "reason: {reason}");
-    // Short-circuit order: later checks did not run.
-    assert_eq!(report.checks.len(), 1);
+        let report = admit_overlay(&base, &isolate(), overlay).await;
+        assert_eq!(report.outcome, AdmissionOutcome::Rejected);
+        assert!(report.admitted.is_none());
+        let reason = failed_reason(&report, CheckKind::Schema);
+        assert!(reason.contains("output_schema"), "reason: {reason}");
+        assert!(reason.contains("exactly match"), "reason: {reason}");
+        // Short-circuit order: later checks did not run.
+        assert_eq!(report.checks.len(), 1);
+    });
 }
 
 #[test]
 fn malformed_schema_is_rejected_at_admission() {
-    let base = base();
-    let mut overlay = overlay("main/malformed", vec![echo_grant()], None, &[], &[]);
-    // Not a JSON Schema document at all (and not equal to the slot's).
-    overlay.manifest.output_schema = json!(42);
+    block_on(async {
+        let base = base();
+        let mut overlay = overlay("main/malformed", vec![echo_grant()], None, &[], &[]);
+        // Not a JSON Schema document at all (and not equal to the slot's).
+        overlay.manifest.output_schema = json!(42);
 
-    let report = admit_overlay(&base, &isolate(), overlay);
-    assert_eq!(report.outcome, AdmissionOutcome::Rejected);
-    let reason = failed_reason(&report, CheckKind::Schema);
-    assert!(reason.contains("well-formed"), "reason: {reason}");
+        let report = admit_overlay(&base, &isolate(), overlay).await;
+        assert_eq!(report.outcome, AdmissionOutcome::Rejected);
+        let reason = failed_reason(&report, CheckKind::Schema);
+        assert!(reason.contains("well-formed"), "reason: {reason}");
+    });
 }
 
 #[test]
 fn external_ref_is_rejected_without_any_fetch() {
-    for reference in ["https://example.com/schema.json", "file:///tmp/schema.json"] {
-        // The slot schema itself carries the external reference, and
-        // the overlay declares exactly the same schema: only the
-        // external-reference rule can reject this (nothing is fetched;
-        // the validator build has no http/file retrievers at all).
-        let external = json!({"$ref": reference});
+    block_on(async {
+        for reference in ["https://example.com/schema.json", "file:///tmp/schema.json"] {
+            // The slot schema itself carries the external reference, and
+            // the overlay declares exactly the same schema: only the
+            // external-reference rule can reject this (nothing is fetched;
+            // the validator build has no http/file retrievers at all).
+            let external = json!({"$ref": reference});
+            let main = main_id();
+            let base = Base::new(vec![Slot::new(
+                main.clone(),
+                Module::js(main, "base-main"),
+                input_schema(),
+                external.clone(),
+                vec![echo_grant()],
+                10,
+            )
+            .unwrap()])
+            .unwrap();
+            let mut overlay = overlay("main/external-ref", vec![echo_grant()], None, &[], &[]);
+            overlay.manifest.output_schema = external;
+
+            let report = admit_overlay(&base, &isolate(), overlay).await;
+            assert_eq!(
+                report.outcome,
+                AdmissionOutcome::Rejected,
+                "ref {reference}"
+            );
+            let reason = failed_reason(&report, CheckKind::Schema);
+            assert!(
+                reason.contains("external"),
+                "ref {reference}, reason: {reason}"
+            );
+            assert!(
+                reason.contains(reference),
+                "ref {reference}, reason: {reason}"
+            );
+        }
+    });
+}
+
+#[test]
+fn internal_ref_schema_passes_and_mints_admitted_overlay() {
+    block_on(async {
+        // Internal '#/$defs/...' reference, declared identically by the slot.
+        let input = json!({
+            "type": "object",
+            "properties": {"name": {"$ref": "#/$defs/name"}},
+            "required": ["name"],
+            "$defs": {"name": {"type": "string"}}
+        });
         let main = main_id();
         let base = Base::new(vec![Slot::new(
             main.clone(),
             Module::js(main, "base-main"),
-            input_schema(),
-            external.clone(),
+            input.clone(),
+            output_schema(),
             vec![echo_grant()],
             10,
         )
         .unwrap()])
         .unwrap();
-        let mut overlay = overlay("main/external-ref", vec![echo_grant()], None, &[], &[]);
-        overlay.manifest.output_schema = external;
+        let mut overlay = overlay("main/internal-ref", vec![echo_grant()], Some(10), &[], &[]);
+        overlay.manifest.input_schema = input;
 
-        let report = admit_overlay(&base, &isolate(), overlay);
+        let report = admit_overlay(&base, &isolate(), overlay).await;
         assert_eq!(
             report.outcome,
-            AdmissionOutcome::Rejected,
-            "ref {reference}"
+            AdmissionOutcome::Admitted,
+            "checks: {:?}",
+            report.checks
         );
-        let reason = failed_reason(&report, CheckKind::Schema);
-        assert!(
-            reason.contains("external"),
-            "ref {reference}, reason: {reason}"
+        assert_eq!(report.checks.len(), 4);
+        assert!(report.checks.iter().all(|check| check.passed()));
+        let admitted = report.admitted.expect("admitted token minted");
+        assert_eq!(
+            admitted.name(),
+            &OverlayName::new("main/internal-ref").unwrap()
         );
-        assert!(
-            reason.contains(reference),
-            "ref {reference}, reason: {reason}"
-        );
-    }
-}
-
-#[test]
-fn internal_ref_schema_passes_and_mints_admitted_overlay() {
-    // Internal '#/$defs/...' reference, declared identically by the slot.
-    let input = json!({
-        "type": "object",
-        "properties": {"name": {"$ref": "#/$defs/name"}},
-        "required": ["name"],
-        "$defs": {"name": {"type": "string"}}
+        assert!(admitted.verify_base(base.digest()).is_ok());
+        let stale = BaseDigest::from_hex(&"0".repeat(64)).unwrap();
+        assert!(matches!(
+            admitted.verify_base(&stale),
+            Err(Error::StaleAdmission { .. })
+        ));
     });
-    let main = main_id();
-    let base = Base::new(vec![Slot::new(
-        main.clone(),
-        Module::js(main, "base-main"),
-        input.clone(),
-        output_schema(),
-        vec![echo_grant()],
-        10,
-    )
-    .unwrap()])
-    .unwrap();
-    let mut overlay = overlay("main/internal-ref", vec![echo_grant()], Some(10), &[], &[]);
-    overlay.manifest.input_schema = input;
-
-    let report = admit_overlay(&base, &isolate(), overlay);
-    assert_eq!(
-        report.outcome,
-        AdmissionOutcome::Admitted,
-        "checks: {:?}",
-        report.checks
-    );
-    assert_eq!(report.checks.len(), 4);
-    assert!(report.checks.iter().all(|check| check.passed()));
-    let admitted = report.admitted.expect("admitted token minted");
-    assert_eq!(
-        admitted.name(),
-        &OverlayName::new("main/internal-ref").unwrap()
-    );
-    assert!(admitted.verify_base(base.digest()).is_ok());
-    let stale = BaseDigest::from_hex(&"0".repeat(64)).unwrap();
-    assert!(matches!(
-        admitted.verify_base(&stale),
-        Err(Error::StaleAdmission { .. })
-    ));
 }
 
 #[test]
 fn ungranted_effect_and_constraint_mismatch_are_rejected() {
-    let base = base();
+    block_on(async {
+        let base = base();
 
-    // Effect the slot never granted.
-    let secret = CapabilityGrant::new(EffectName::new("secret").unwrap(), json!(null));
-    let report = admit_overlay(
-        &base,
-        &isolate(),
-        overlay("main/secret", vec![secret], None, &[], &[]),
-    );
-    assert_eq!(report.outcome, AdmissionOutcome::Rejected);
-    let reason = failed_reason(&report, CheckKind::Capability);
-    assert!(reason.contains("secret"), "reason: {reason}");
-    assert!(reason.contains("exact-match"), "reason: {reason}");
-    assert_eq!(report.checks.len(), 2);
+        // Effect the slot never granted.
+        let secret = CapabilityGrant::new(EffectName::new("secret").unwrap(), json!(null));
+        let report = admit_overlay(
+            &base,
+            &isolate(),
+            overlay("main/secret", vec![secret], None, &[], &[]),
+        )
+        .await;
+        assert_eq!(report.outcome, AdmissionOutcome::Rejected);
+        let reason = failed_reason(&report, CheckKind::Capability);
+        assert!(reason.contains("secret"), "reason: {reason}");
+        assert!(reason.contains("exact-match"), "reason: {reason}");
+        assert_eq!(report.checks.len(), 2);
 
-    // Same effect as a slot grant, but a different constraint.
-    let wrong_constraint =
-        CapabilityGrant::new(EffectName::new("exec").unwrap(), json!({"cmd": "rm"}));
-    let report = admit_overlay(
-        &base,
-        &isolate(),
-        overlay(
-            "main/wrong-constraint",
-            vec![wrong_constraint],
-            None,
-            &[],
-            &[],
-        ),
-    );
-    assert_eq!(report.outcome, AdmissionOutcome::Rejected);
-    let reason = failed_reason(&report, CheckKind::Capability);
-    assert!(reason.contains("exec"), "reason: {reason}");
-    assert!(reason.contains("rm"), "reason: {reason}");
+        // Same effect as a slot grant, but a different constraint.
+        let wrong_constraint =
+            CapabilityGrant::new(EffectName::new("exec").unwrap(), json!({"cmd": "rm"}));
+        let report = admit_overlay(
+            &base,
+            &isolate(),
+            overlay(
+                "main/wrong-constraint",
+                vec![wrong_constraint],
+                None,
+                &[],
+                &[],
+            ),
+        )
+        .await;
+        assert_eq!(report.outcome, AdmissionOutcome::Rejected);
+        let reason = failed_reason(&report, CheckKind::Capability);
+        assert!(reason.contains("exec"), "reason: {reason}");
+        assert!(reason.contains("rm"), "reason: {reason}");
+    });
 }
 
 #[test]
 fn budget_above_slot_ceiling_is_rejected() {
-    let base = base();
-    let report = admit_overlay(
-        &base,
-        &isolate(),
-        overlay("main/over-budget", vec![echo_grant()], Some(11), &[], &[]),
-    );
-    assert_eq!(report.outcome, AdmissionOutcome::Rejected);
-    let reason = failed_reason(&report, CheckKind::Budget);
-    assert!(reason.contains("budget 11"), "reason: {reason}");
-    assert!(reason.contains("ceiling 10"), "reason: {reason}");
-    assert_eq!(report.checks.len(), 3);
+    block_on(async {
+        let base = base();
+        let report = admit_overlay(
+            &base,
+            &isolate(),
+            overlay("main/over-budget", vec![echo_grant()], Some(11), &[], &[]),
+        )
+        .await;
+        assert_eq!(report.outcome, AdmissionOutcome::Rejected);
+        let reason = failed_reason(&report, CheckKind::Budget);
+        assert!(reason.contains("budget 11"), "reason: {reason}");
+        assert!(reason.contains("ceiling 10"), "reason: {reason}");
+        assert_eq!(report.checks.len(), 3);
+    });
 }
 
 #[test]
 fn failing_declared_test_rejects_and_passing_test_admits() {
-    let base = base();
+    block_on(async {
+        let base = base();
 
-    // Declared test returns false.
-    let isolate = isolate();
-    let test_id = ModuleId::new("test/check").unwrap();
-    isolate.register(test_id.clone(), |_, _, _input| Ok(json!(false)));
-    let report = admit_overlay(
-        &base,
-        &isolate,
-        overlay(
-            "main/failing-test",
-            vec![echo_grant()],
-            None,
-            &["test/check"],
-            &[("test/check", "test-source")],
-        ),
-    );
-    assert_eq!(report.outcome, AdmissionOutcome::Rejected);
-    assert!(report.admitted.is_none());
-    let reason = failed_reason(&report, CheckKind::Tests);
-    assert!(reason.contains("test/check"), "reason: {reason}");
-    assert_eq!(report.checks.len(), 4);
+        // Declared test returns false.
+        let isolate = isolate();
+        let test_id = ModuleId::new("test/check").unwrap();
+        isolate.register(test_id.clone(), |_, _, _input| Ok(json!(false)));
+        let report = admit_overlay(
+            &base,
+            &isolate,
+            overlay(
+                "main/failing-test",
+                vec![echo_grant()],
+                None,
+                &["test/check"],
+                &[("test/check", "test-source")],
+            ),
+        )
+        .await;
+        assert_eq!(report.outcome, AdmissionOutcome::Rejected);
+        assert!(report.admitted.is_none());
+        let reason = failed_reason(&report, CheckKind::Tests);
+        assert!(reason.contains("test/check"), "reason: {reason}");
+        assert_eq!(report.checks.len(), 4);
 
-    // Declared test errors.
-    isolate.register(test_id.clone(), |_, _, _input| {
-        Err(Error::InvokeFailed("assertion boom".to_string()))
+        // Declared test errors.
+        isolate.register(test_id.clone(), |_, _, _input| {
+            Err(Error::InvokeFailed("assertion boom".to_string()))
+        });
+        let report = admit_overlay(
+            &base,
+            &isolate,
+            overlay(
+                "main/erroring-test",
+                vec![echo_grant()],
+                None,
+                &["test/check"],
+                &[("test/check", "test-source")],
+            ),
+        )
+        .await;
+        assert_eq!(report.outcome, AdmissionOutcome::Rejected);
+        let reason = failed_reason(&report, CheckKind::Tests);
+        assert!(reason.contains("assertion boom"), "reason: {reason}");
+
+        // Declared test passes by calling the mock echo effect through the
+        // layer's effective grants.
+        let echo = EffectName::new("echo").unwrap();
+        isolate.register_async(test_id, move |effects, caps, _input| {
+            let echo = echo.clone();
+            async move {
+                let value = effects
+                    .call(&caps, &echo, &json!(null), json!("mocked"))
+                    .await?;
+                Ok(json!(value == json!("mocked")))
+            }
+        });
+        let report = admit_overlay(
+            &base,
+            &isolate,
+            overlay(
+                "main/passing-test",
+                vec![echo_grant()],
+                None,
+                &["test/check"],
+                &[("test/check", "test-source")],
+            ),
+        )
+        .await;
+        assert_eq!(
+            report.outcome,
+            AdmissionOutcome::Admitted,
+            "checks: {:?}",
+            report.checks
+        );
+        assert!(report.check(CheckKind::Tests).unwrap().passed());
+        assert!(report.admitted.is_some());
     });
-    let report = admit_overlay(
-        &base,
-        &isolate,
-        overlay(
-            "main/erroring-test",
-            vec![echo_grant()],
-            None,
-            &["test/check"],
-            &[("test/check", "test-source")],
-        ),
-    );
-    assert_eq!(report.outcome, AdmissionOutcome::Rejected);
-    let reason = failed_reason(&report, CheckKind::Tests);
-    assert!(reason.contains("assertion boom"), "reason: {reason}");
-
-    // Declared test passes by calling the mock echo effect through the
-    // layer's effective grants.
-    let echo = EffectName::new("echo").unwrap();
-    isolate.register(test_id, move |effects, caps, _input| {
-        let value = effects.call(caps, &echo, &json!(null), json!("mocked"))?;
-        Ok(json!(value == json!("mocked")))
-    });
-    let report = admit_overlay(
-        &base,
-        &isolate,
-        overlay(
-            "main/passing-test",
-            vec![echo_grant()],
-            None,
-            &["test/check"],
-            &[("test/check", "test-source")],
-        ),
-    );
-    assert_eq!(
-        report.outcome,
-        AdmissionOutcome::Admitted,
-        "checks: {:?}",
-        report.checks
-    );
-    assert!(report.check(CheckKind::Tests).unwrap().passed());
-    assert!(report.admitted.is_some());
 }
 
 #[test]
 fn overlay_with_no_declared_tests_passes_the_test_check() {
-    let base = base();
-    let report = admit_overlay(
-        &base,
-        &isolate(),
-        overlay("main/no-tests", vec![], None, &[], &[]),
-    );
-    assert_eq!(
-        report.outcome,
-        AdmissionOutcome::Admitted,
-        "checks: {:?}",
-        report.checks
-    );
-    assert!(report.check(CheckKind::Tests).unwrap().passed());
+    block_on(async {
+        let base = base();
+        let report = admit_overlay(
+            &base,
+            &isolate(),
+            overlay("main/no-tests", vec![], None, &[], &[]),
+        )
+        .await;
+        assert_eq!(
+            report.outcome,
+            AdmissionOutcome::Admitted,
+            "checks: {:?}",
+            report.checks
+        );
+        assert!(report.check(CheckKind::Tests).unwrap().passed());
+    });
+}
+
+fn extending_overlay(name: &str, grants: Vec<CapabilityGrant>, source: &str) -> Overlay {
+    let manifest = OverlayManifest::builder(OverlayName::new(name).unwrap(), Version::new(0, 1, 0))
+        .extends(main_id())
+        .required_capabilities(grants)
+        .input_schema(input_schema())
+        .output_schema(output_schema())
+        .build()
+        .unwrap();
+    Overlay::new(manifest, vec![Module::js(main_id(), source)])
 }
 
 #[test]
-fn extends_overlay_is_rejected_at_admission() {
-    let base = base();
-    let manifest = OverlayManifest::builder(
-        OverlayName::new("main/extends").unwrap(),
-        Version::new(0, 1, 0),
-    )
-    .extends(main_id())
-    .input_schema(input_schema())
-    .output_schema(output_schema())
-    .build()
-    .unwrap();
-    let overlay = Overlay::new(manifest, vec![Module::js(main_id(), "overlay-main")]);
+fn extends_overlay_is_admitted_at_admission() {
+    block_on(async {
+        let base = base();
+        let source =
+            "import prev from \"clay:prev\"; export default async function main(i, e) { return prev(i); }";
+        let report = admit_overlay(
+            &base,
+            &isolate(),
+            extending_overlay("main/extends", vec![echo_grant()], source),
+        )
+        .await;
+        assert_eq!(
+            report.outcome,
+            AdmissionOutcome::Admitted,
+            "checks: {:?}",
+            report.checks
+        );
+        assert!(report.admitted.is_some());
 
-    let report = admit_overlay(&base, &isolate(), overlay);
-    assert_eq!(report.outcome, AdmissionOutcome::Rejected);
-    let reason = failed_reason(&report, CheckKind::Schema);
-    assert!(
-        reason.contains("extends not supported in v0.0.1"),
-        "reason: {reason}"
-    );
+        // An extends overlay declaring an ungranted effect is still
+        // rejected by the capability check.
+        let secret = CapabilityGrant::new(EffectName::new("secret").unwrap(), json!(null));
+        let report = admit_overlay(
+            &base,
+            &isolate(),
+            extending_overlay("main/extends-secret", vec![secret], source),
+        )
+        .await;
+        assert_eq!(report.outcome, AdmissionOutcome::Rejected);
+        let reason = failed_reason(&report, CheckKind::Capability);
+        assert!(reason.contains("secret"), "reason: {reason}");
+    });
+}
+
+#[test]
+fn replaces_overlay_importing_clay_prev_is_rejected_at_admission() {
+    block_on(async {
+        let base = base();
+        let mut overlay = overlay("main/bad-prev", vec![echo_grant()], None, &[], &[]);
+        overlay.modules[0].source =
+            "import prev from \"clay:prev\"; export default prev;".to_string();
+
+        let report = admit_overlay(&base, &isolate(), overlay).await;
+        assert_eq!(report.outcome, AdmissionOutcome::Rejected);
+        assert!(report.admitted.is_none());
+        let reason = failed_reason(&report, CheckKind::Schema);
+        assert!(reason.contains("clay:prev"), "reason: {reason}");
+        assert_eq!(report.checks.len(), 1);
+    });
 }

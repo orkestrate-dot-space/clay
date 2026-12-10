@@ -11,8 +11,8 @@ use serde_json::json;
 
 use common::{default_limits, echo_capabilities, echo_table, limits, module_id, stack};
 
-#[test]
-fn infinite_loop_is_stopped_by_wall_time_interrupt() {
+#[tokio::test(flavor = "current_thread")]
+async fn infinite_loop_is_stopped_by_wall_time_interrupt() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -23,10 +23,12 @@ fn infinite_loop_is_stopped_by_wall_time_interrupt() {
             EffectTable::new(100),
             limits(64 * 1024 * 1024, 150, 100),
         )
+        .await
         .unwrap();
     let started = Instant::now();
     let error = generation
         .invoke(&module_id("main"), json!(null))
+        .await
         .unwrap_err();
     assert!(matches!(error, Error::InvokeFailed(_)), "got {error:?}");
     assert!(error.to_string().contains("wall-time"), "got {error}");
@@ -38,17 +40,19 @@ fn infinite_loop_is_stopped_by_wall_time_interrupt() {
     assert_eq!(generation.inflight(), 0);
 }
 
-#[test]
-fn infinite_loop_at_load_fails_load_with_wall_time() {
+#[tokio::test(flavor = "current_thread")]
+async fn infinite_loop_at_load_fails_load_with_wall_time() {
     let isolate = QuickJsIsolate::new();
-    let result = isolate.load(
-        stack(&[(
-            "main",
-            "while (true) {}\nexport default function main() { return 1; }",
-        )]),
-        EffectTable::new(100),
-        limits(64 * 1024 * 1024, 150, 100),
-    );
+    let result = isolate
+        .load(
+            stack(&[(
+                "main",
+                "while (true) {}\nexport default function main() { return 1; }",
+            )]),
+            EffectTable::new(100),
+            limits(64 * 1024 * 1024, 150, 100),
+        )
+        .await;
     let message = match result {
         Err(error @ Error::LoadFailed(_)) => error.to_string(),
         Err(error) => panic!("expected LoadFailed, got {error:?}"),
@@ -57,8 +61,8 @@ fn infinite_loop_at_load_fails_load_with_wall_time() {
     assert!(message.contains("wall-time"), "got {message}");
 }
 
-#[test]
-fn allocation_bomb_is_stopped_by_memory_limit() {
+#[tokio::test(flavor = "current_thread")]
+async fn allocation_bomb_is_stopped_by_memory_limit() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -84,20 +88,25 @@ fn allocation_bomb_is_stopped_by_memory_limit() {
             EffectTable::new(100),
             limits(8 * 1024 * 1024, 5_000, 100),
         )
+        .await
         .unwrap();
     let error = generation
         .invoke(&module_id("main"), json!(null))
+        .await
         .unwrap_err();
     assert!(matches!(error, Error::InvokeFailed(_)), "got {error:?}");
     // The generation is not wedged: a benign entry still serves.
     assert_eq!(
-        generation.invoke(&module_id("ok"), json!(null)).unwrap(),
+        generation
+            .invoke(&module_id("ok"), json!(null))
+            .await
+            .unwrap(),
         json!("recovered")
     );
 }
 
-#[test]
-fn effect_call_budget_is_enforced_from_js() {
+#[tokio::test(flavor = "current_thread")]
+async fn effect_call_budget_is_enforced_from_js() {
     let main = module_id("main");
     let table = echo_table(100);
     let isolate = QuickJsIsolate::new().with_module_capabilities(main.clone(), echo_capabilities());
@@ -105,10 +114,10 @@ fn effect_call_budget_is_enforced_from_js() {
         .load(
             stack(&[(
                 "main",
-                "export default function main(input, effects) {\
+                "export default async function main(input, effects) {\
                     let count = 0;\
                     try {\
-                        for (let i = 0; i < 5; i++) { effects.echo(null); count += 1; }\
+                        for (let i = 0; i < 5; i++) { await effects.echo(null); count += 1; }\
                     } catch (e) { return { count, message: e.message }; }\
                     return { count, message: \"\" };\
                  }",
@@ -116,8 +125,9 @@ fn effect_call_budget_is_enforced_from_js() {
             table.clone(),
             limits(64 * 1024 * 1024, 1_000, 3),
         )
+        .await
         .unwrap();
-    let result = generation.invoke(&main, json!(null)).unwrap();
+    let result = generation.invoke(&main, json!(null)).await.unwrap();
     assert_eq!(result["count"], json!(3), "got {result}");
     assert!(
         result["message"].as_str().unwrap().contains("budget"),
@@ -126,8 +136,8 @@ fn effect_call_budget_is_enforced_from_js() {
     assert_eq!(table.call_count(), 3);
 }
 
-#[test]
-fn effect_table_budget_is_also_enforced() {
+#[tokio::test(flavor = "current_thread")]
+async fn effect_table_budget_is_also_enforced() {
     let main = module_id("main");
     let table = echo_table(2);
     let isolate = QuickJsIsolate::new().with_module_capabilities(main.clone(), echo_capabilities());
@@ -135,10 +145,10 @@ fn effect_table_budget_is_also_enforced() {
         .load(
             stack(&[(
                 "main",
-                "export default function main(input, effects) {\
+                "export default async function main(input, effects) {\
                     let count = 0;\
                     try {\
-                        for (let i = 0; i < 5; i++) { effects.echo(null); count += 1; }\
+                        for (let i = 0; i < 5; i++) { await effects.echo(null); count += 1; }\
                     } catch (e) { return { count, message: e.message }; }\
                     return { count, message: \"\" };\
                  }",
@@ -146,8 +156,9 @@ fn effect_table_budget_is_also_enforced() {
             table.clone(),
             default_limits(),
         )
+        .await
         .unwrap();
-    let result = generation.invoke(&main, json!(null)).unwrap();
+    let result = generation.invoke(&main, json!(null)).await.unwrap();
     assert_eq!(result["count"], json!(2), "got {result}");
     assert!(
         result["message"].as_str().unwrap().contains("budget"),
@@ -156,28 +167,35 @@ fn effect_table_budget_is_also_enforced() {
     assert_eq!(table.call_count(), 2);
 }
 
-#[test]
-fn effect_budget_is_per_invoke() {
+#[tokio::test(flavor = "current_thread")]
+async fn effect_budget_is_per_invoke() {
     let main = module_id("main");
     let isolate = QuickJsIsolate::new().with_module_capabilities(main.clone(), echo_capabilities());
     let generation = isolate
         .load(
             stack(&[(
                 "main",
-                "export default function main(input, effects) {\
-                    effects.echo(null); effects.echo(null); return \"ok\";\
+                "export default async function main(input, effects) {\
+                    await effects.echo(null); await effects.echo(null); return \"ok\";\
                  }",
             )]),
             echo_table(100),
             limits(64 * 1024 * 1024, 1_000, 2),
         )
+        .await
         .unwrap();
-    assert_eq!(generation.invoke(&main, json!(null)).unwrap(), json!("ok"));
-    assert_eq!(generation.invoke(&main, json!(null)).unwrap(), json!("ok"));
+    assert_eq!(
+        generation.invoke(&main, json!(null)).await.unwrap(),
+        json!("ok")
+    );
+    assert_eq!(
+        generation.invoke(&main, json!(null)).await.unwrap(),
+        json!("ok")
+    );
 }
 
-#[test]
-fn deep_recursion_is_a_catchable_error_not_a_crash() {
+#[tokio::test(flavor = "current_thread")]
+async fn deep_recursion_is_a_catchable_error_not_a_crash() {
     let isolate = QuickJsIsolate::new();
     let generation = isolate
         .load(
@@ -189,9 +207,11 @@ fn deep_recursion_is_a_catchable_error_not_a_crash() {
             EffectTable::new(100),
             default_limits(),
         )
+        .await
         .unwrap();
     let error = generation
         .invoke(&module_id("main"), json!(null))
+        .await
         .unwrap_err();
     assert!(matches!(error, Error::InvokeFailed(_)), "got {error:?}");
     assert_eq!(generation.inflight(), 0);
