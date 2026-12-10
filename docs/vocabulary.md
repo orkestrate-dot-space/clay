@@ -37,7 +37,8 @@ Public terms used in docs, CLI, MCP, and the site. Internal Rust code may use sh
 |---|---|
 | **Index** | A static JSON list of a product's starter plugins (and optionally community ones). |
 | **Install** | Fetch a plugin (local path, GitHub, or index name), run admission, and activate it if it passes. |
-| **Drop** | Deactivate an active plugin and swap in a new generation without it. |
+| **Remove** | Deactivate an active plugin and swap in a new generation without it (internally `Runtime::drop` in Rust). |
+| **Check** | Dry-run admission on a plugin directory without activating or persisting it. |
 
 ## What we do not say publicly
 
