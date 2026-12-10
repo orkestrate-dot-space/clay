@@ -5,4 +5,5 @@ members = [
     "crates/clay-isolate-quickjs",
     "crates/clay-isolate-wasm",
     "crates/clay-macros",
+    "examples/sandbox",
 ]

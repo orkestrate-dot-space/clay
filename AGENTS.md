@@ -138,8 +138,33 @@ Overlays compose in explicit order on top of the immutable base.
 
 ## Current status
 
-Early design / pre-implementation.  
-The architecture and invariants in this file are authoritative. When implementation begins, update the “Current status” section and add concrete build/run instructions.
+v0.0.1 Phases 0–3 implemented: `clay-core` types/traits, `EffectTable`,
+pure `compose`, the admission pipeline (schema → capability → budget →
+declared tests, minting `AdmittedOverlay`), the QuickJS isolate with
+per-layer frozen effects and transactional generations, the
+`Runtime` facade (`submit` / `activate` / `drop` / `invoke`), with
+negative tests at each boundary, and the `examples/sandbox`
+file-backed CLI (`sandbox-example`: `run` / `submit` / `activate` /
+`drop` / `stack`, zero-trusted re-admission of persisted overlays on
+every startup), one working overlay (`format/compact-json`), one
+rejected overlay (`format/requires-exec`), and a binary-driven
+closed-loop integration test. Not yet: bindings, and the WASM
+isolate placeholder.
+
+**I6 staging:** isolate code is ordinary ES2020 JavaScript (ES modules)
+running in QuickJS. TypeScript is authored/type-checked/stripped
+outside the isolate; WASM and Python are later backends behind the
+same `Isolate` trait.
+
+Build/test (the three gates):
+
+```
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+The architecture and invariants in this file are authoritative.
 
 ## Questions an agent should ask before large changes
 

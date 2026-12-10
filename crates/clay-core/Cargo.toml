@@ -2,3 +2,25 @@
 name = "clay-core"
 version = "0.1.0"
 edition = "2021"
+
+[features]
+default = []
+# Exposes the test-only MockIsolate backend to downstream crates.
+testing = []
+
+# serde/serde_json: manifest (de)serialization and JSON schemas/values.
+# thiserror: the single clay_core::Error enum.
+# sha2: BaseDigest (SHA-256 of base content).
+# semver: Version identifiers.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+semver = { version = "1", features = ["serde"] }
+thiserror = "2"
+# jsonschema: JSON Schema validation for admission/runtime checks (2.1); default-features = false is mandatory to forbid resolve-http/resolve-file so external $refs are never fetched (I1).
+jsonschema = { version = "=0.65.0", default-features = false }
+
+[dev-dependencies]
+# Enables the test-only MockIsolate for clay-core's own integration tests.
+clay-core = { path = ".", features = ["testing"] }

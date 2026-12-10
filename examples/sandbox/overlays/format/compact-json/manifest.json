@@ -1,0 +1,30 @@
+{
+  "name": "format/compact-json",
+  "version": "0.1.0",
+  "replaces": "format",
+  "required_capabilities": [],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "stdout": {"type": "string"},
+      "stderr": {"type": "string"},
+      "exit_code": {"type": "integer"},
+      "success": {"type": "boolean"}
+    },
+    "required": ["stdout", "stderr", "exit_code", "success"],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "exit_code": {"type": "integer"},
+      "ok": {"type": "boolean"},
+      "stdout": {"type": "string"},
+      "stderr": {"type": "string"},
+      "summary": {"type": "string"}
+    },
+    "required": ["exit_code", "ok", "stdout", "stderr", "summary"],
+    "additionalProperties": false
+  },
+  "tests": ["test/check"]
+}

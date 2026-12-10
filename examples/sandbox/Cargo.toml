@@ -1,0 +1,12 @@
+[package]
+name = "sandbox-example"
+version = "0.1.0"
+edition = "2021"
+
+# CLI arguments are parsed with std::env::args (five commands, one flag):
+# adding clap would buy nothing here and widens the dependency surface.
+[dependencies]
+clay-core = { path = "../../crates/clay-core" }
+clay-isolate-quickjs = { path = "../../crates/clay-isolate-quickjs" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

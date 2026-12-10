@@ -2,3 +2,24 @@
 name = "clay-isolate-quickjs"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+clay-core = { path = "../clay-core" }
+serde_json = "1"
+# rquickjs pinned exactly: the isolate API (custom intrinsics, module
+# loader, interrupt handler) changes between minor releases, so we do
+# not float. default-features = false keeps the feature set explicit:
+#   std      - host std integration (no std/os JS modules are exposed;
+#              see Context::custom in src/lib.rs)
+#   loader   - custom module Resolver/Loader serving only stack modules
+#   parallel - Runtime/Context Send+Sync (generations cross threads)
+# FORBIDDEN features (do not enable):
+#   full        - pulls in dyn-load (native .so/.dll loading): ambient
+#                 host-code authority, incompatible with I1.
+#   rust-alloc / allocator - routes QuickJS allocations through the Rust
+#                 allocator and silently turns set_memory_limit into a
+#                 no-op (rquickjs docs), defeating ResourceLimits.
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "loader", "parallel"] }
+
+[dev-dependencies]
+serde_json = "1"
