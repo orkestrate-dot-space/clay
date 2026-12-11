@@ -249,6 +249,28 @@ against the output schema. Declared sub-slots are callable this way
 and directly via `Runtime::invoke`; wrong-shaped cross-slot values
 fail with a schema error before/after the target runs accordingly.
 
+Capability-subset rule (I2, enforced in the isolate resolver at
+load): an importer may only import `clay:slot/<target>` if it holds
+**every reachable grant** of `<target>` by exact `(effect,
+constraint)` match. Reachable grants are the union of effective
+grants across *all* layers in the target's chain — so a zero-grant
+`extends` head on a privileged base still exposes the base grants
+(reachable via `clay:prev`), and a grants-empty caller importing a
+privileged slot fails to load with a capability-escalation error.
+`[] ⊆ {exec}` (granted caller, grants-empty callee) and `[] ⊆ []`
+(zero-grant declared sub-slot) pass. `clay:prev` imports are exempt:
+they only ever bind the previous layer under that layer's own
+grants.
+
+Per-layer budgets: each layer's (and helper's) own budget from the
+composed stack is enforced by the isolate backend on that layer's
+own effect calls only (per-layer counter in QuickJS; layer-scoped
+fork in the mock), under a generation-wide host ceiling of
+`min(table budget, limits.max_effect_calls)`. A low-budget declared
+sub-slot (e.g. budget 0) therefore never throttles unrelated slots;
+exhausting a layer's own budget fails with the standard
+`effect call budget exhausted (limit <N>)` error.
+
 ### Runtime + inspection — `runtime` (A4)
 
 `Runtime` (all methods `&self`, async except inspection) is the only

@@ -365,6 +365,11 @@ async fn dropping_declarer_blocked_by_dependent_then_removes_lint() {
 async fn wrong_shaped_cross_slot_input_fails_with_schema_error() {
     // (e, input) the target must not run at all: b's echo effect is
     // never called when the wrapper's input validation rejects.
+    // Note: `main` now also holds `echo` — under the clay:slot
+    // capability-subset rule a caller must hold every reachable
+    // grant of its callee, so this schema test's caller is granted
+    // echo alongside `b` (previously grants-empty, which now fails
+    // the load as capability escalation).
     let echo_calls = Arc::new(AtomicUsize::new(0));
     let table = EffectTable::new(100);
     let counter = Arc::clone(&echo_calls);
@@ -392,7 +397,13 @@ async fn wrong_shaped_cross_slot_input_fails_with_schema_error() {
         return \"b:\" + input.text;\
     }";
     let base = Base::new(vec![
-        slot(main_id(), main_source, json!(true), json!(true), vec![]),
+        slot(
+            main_id(),
+            main_source,
+            json!(true),
+            json!(true),
+            vec![grant("echo")],
+        ),
         slot(
             b_id(),
             b_source,
@@ -426,7 +437,9 @@ async fn wrong_shaped_cross_slot_output_fails_with_schema_error() {
     // (e, output) b runs (its echo fires) but returns a number where
     // its output schema requires a string: the wrapper's output
     // validation rejects it, and direct Runtime::invoke on b withholds
-    // the same wrong-shaped result with Error::Schema.
+    // the same wrong-shaped result with Error::Schema. Like the
+    // input test, `main` holds `echo` so the clay:slot subset rule
+    // admits the import and the schema behaviour is what is tested.
     let echo_calls = Arc::new(AtomicUsize::new(0));
     let table = EffectTable::new(100);
     let counter = Arc::clone(&echo_calls);
@@ -454,7 +467,13 @@ async fn wrong_shaped_cross_slot_output_fails_with_schema_error() {
         return 42;\
     }";
     let base = Base::new(vec![
-        slot(main_id(), main_source, json!(true), json!(true), vec![]),
+        slot(
+            main_id(),
+            main_source,
+            json!(true),
+            json!(true),
+            vec![grant("echo")],
+        ),
         slot(
             b_id(),
             b_source,
@@ -493,9 +512,15 @@ async fn wrong_shaped_cross_slot_output_fails_with_schema_error() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn nested_and_concurrent_cross_slot_calls_keep_layer_effects() {
-    // A(main, {exec}) -> B({}) -> C({echo}) nested, plus A calling B
-    // and C concurrently via Promise.all: every layer runs under its
-    // own head effects, keyed by layer VM name.
+    // A(main) -> B -> C({echo}) nested, plus A calling B and C
+    // concurrently via Promise.all: every layer runs under its own
+    // head effects, keyed by layer VM name. Grants updated for the
+    // clay:slot subset rule: callers must hold every reachable grant
+    // of their callees, so main holds {exec, echo} and b holds
+    // {echo} (previously main {exec} / b {}, which now fail to load
+    // as capability escalation into c). The keying assertions are
+    // unchanged: exec never leaks into b or c (`bExec`/`cExec`
+    // stay undefined) even though main holds it.
     let main_source = "import bFn from \"clay:slot/b\";\n\
         import cFn from \"clay:slot/c\";\n\
         export default async function main(input, effects) {\
@@ -518,14 +543,14 @@ async fn nested_and_concurrent_cross_slot_calls_keep_layer_effects() {
             main_source,
             json!(true),
             json!(true),
-            vec![grant("exec")],
+            vec![grant("exec"), grant("echo")],
         ),
         slot(
             b_id(),
             b_source,
             v_object_schema(),
             json!({"type": "string"}),
-            vec![],
+            vec![grant("echo")],
         ),
         slot(
             ModuleId::new("c").unwrap(),
@@ -625,4 +650,203 @@ async fn missing_slot_import_fails_load() {
     let message = error.to_string();
     assert!(message.contains("ghost"), "got {message}");
     assert!(message.contains("clay:slot"), "got {message}");
+}
+
+fn priv_id() -> ModuleId {
+    ModuleId::new("priv").unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn zero_grant_slot_importing_privileged_slot_fails_load() {
+    // Capability-subset rule (I2): a grants-empty layer importing
+    // `clay:slot/priv`, whose reachable grants include `exec`,
+    // fails the load as capability escalation — visibility of the
+    // slot does not grant authority to exercise its effects.
+    let main_source = "import privFn from \"clay:slot/priv\";\n\
+        export default async function main(input, effects) { return privFn(input); }";
+    let priv_source = "export default function priv(input, effects) { return \"priv\"; }";
+    let base = Base::new(vec![
+        slot(main_id(), main_source, json!(true), json!(true), vec![]),
+        slot(
+            priv_id(),
+            priv_source,
+            json!(true),
+            json!(true),
+            vec![grant("exec")],
+        ),
+    ])
+    .unwrap();
+    let isolate: Arc<dyn Isolate> = Arc::new(QuickJsIsolate::new());
+    let result = Runtime::new(base, isolate, effects_table(), ResourceLimits::default()).await;
+    let error = match result {
+        Ok(_) => panic!("expected LoadFailed for capability escalation into 'priv'"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, Error::LoadFailed(_)),
+        "expected LoadFailed, got {error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("capability escalation"), "got {message}");
+    assert!(message.contains("'exec'"), "got {message}");
+    assert!(message.contains("'priv'"), "got {message}");
+    assert!(message.contains("clay:base/main"), "got {message}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn zero_grant_importer_fails_for_privileged_slot_with_zero_grant_extends_head() {
+    // Transitive reachable-grants check: `priv`'s head is a
+    // zero-grant extends layer, but its reachable grants are the
+    // union across the chain — the base layer's `exec` is still
+    // reachable (the head calls it via `clay:prev`). A zero-grant
+    // importer of `clay:slot/priv` therefore still fails to load.
+    let main_source = "export default function main(input, effects) { return \"main-base\"; }";
+    let priv_source = "export default function priv(input, effects) { return \"priv-base\"; }";
+    let base = Base::new(vec![
+        slot(main_id(), main_source, json!(true), json!(true), vec![]),
+        slot(
+            priv_id(),
+            priv_source,
+            json!(true),
+            json!(true),
+            vec![grant("exec")],
+        ),
+    ])
+    .unwrap();
+    let runtime = make_runtime(base).await;
+
+    // Zero-grant extends head on the privileged base (imports only
+    // `clay:prev`, which is exempt from the subset check).
+    let wrap_source = "import prev from \"clay:prev\";\n\
+        export default async function priv(input, effects) {\
+            return (await prev(input)) + \"+wrap\";\
+        }";
+    let wrap = {
+        let manifest = OverlayManifest::builder(
+            OverlayName::new("priv/wrap").unwrap(),
+            Version::new(0, 1, 0),
+        )
+        .extends(priv_id())
+        .input_schema(json!(true))
+        .output_schema(json!(true))
+        .build()
+        .unwrap();
+        Overlay::new(manifest, vec![Module::js(priv_id(), wrap_source)])
+    };
+    submit_activate(&runtime, wrap).await;
+    assert_eq!(
+        runtime.invoke(&priv_id(), json!(null)).await.unwrap(),
+        json!("priv-base+wrap")
+    );
+
+    // A zero-grant replacer for `main` importing `clay:slot/priv`
+    // admits (admission does not resolve clay:slot) but fails to
+    // load at activation; the previous generation keeps serving.
+    let call_priv_source = "import privFn from \"clay:slot/priv\";\n\
+        export default async function main(input, effects) { return privFn(input); }";
+    let caller = {
+        let manifest = OverlayManifest::builder(
+            OverlayName::new("main/call-priv").unwrap(),
+            Version::new(0, 1, 0),
+        )
+        .replaces(main_id())
+        .input_schema(json!(true))
+        .output_schema(json!(true))
+        .build()
+        .unwrap();
+        Overlay::new(manifest, vec![Module::js(main_id(), call_priv_source)])
+    };
+    let report = runtime.submit(caller).await;
+    assert_eq!(
+        report.outcome,
+        AdmissionOutcome::Admitted,
+        "checks: {:?}",
+        report.checks
+    );
+    let error = runtime
+        .activate(report.into_admitted().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::LoadFailed(_)),
+        "expected LoadFailed, got {error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("capability escalation"), "got {message}");
+    assert!(message.contains("'exec'"), "got {message}");
+    assert!(message.contains("'priv'"), "got {message}");
+    assert!(message.contains("main/call-priv"), "got {message}");
+    // Previous generation untouched.
+    assert_eq!(
+        runtime.stack(),
+        vec![OverlayName::new("priv/wrap").unwrap()]
+    );
+    assert_eq!(
+        runtime.invoke(&main_id(), json!(null)).await.unwrap(),
+        json!("main-base")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn declared_zero_budget_subslot_does_not_throttle_unrelated_slot() {
+    // Budget-leak regression: the generation-wide budget used to be
+    // the minimum over every layer/helper in the stack, so declaring
+    // a sub-slot with budget 0 throttled even unrelated slots.
+    // Per-layer budgets now bound only that layer's own calls: a
+    // declared zero-budget sub-slot must not stop `main` (ceiling
+    // 100) from making more than 2 (or 0) effect calls.
+    let echo_loop = "export default async function main(input, effects) {\
+        let n = 0;\
+        for (let i = 0; i < 5; i++) { await effects.echo(null); n += 1; }\
+        return n;\
+    }";
+    let base = Base::new(vec![slot(
+        main_id(),
+        echo_loop,
+        json!(true),
+        json!(true),
+        vec![grant("echo")],
+    )])
+    .unwrap();
+    let runtime = make_runtime(base).await;
+    assert_eq!(
+        runtime.invoke(&main_id(), json!(null)).await.unwrap(),
+        json!(5)
+    );
+
+    let declared = DeclaredSlot::new(
+        lint_id(),
+        Some(main_id()),
+        json!(true),
+        json!(true),
+        CapabilitySet::empty(),
+        0,
+    );
+    let manifest = OverlayManifest::builder(
+        OverlayName::new("main/add-lint-zero").unwrap(),
+        Version::new(0, 1, 0),
+    )
+    .extends(main_id())
+    .required_capabilities(vec![grant("echo")])
+    .input_schema(json!(true))
+    .output_schema(json!(true))
+    .declares_slot(declared)
+    .build()
+    .unwrap();
+    let overlay = Overlay::new(
+        manifest,
+        vec![
+            Module::js(main_id(), echo_loop),
+            Module::js(
+                lint_id(),
+                "export default function lint(input, effects) { return \"lint\"; }",
+            ),
+        ],
+    );
+    submit_activate(&runtime, overlay).await;
+    assert_eq!(
+        runtime.invoke(&main_id(), json!(null)).await.unwrap(),
+        json!(5),
+        "zero-budget declared sub-slot must not throttle unrelated slot 'main'"
+    );
 }

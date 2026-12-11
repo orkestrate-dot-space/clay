@@ -225,39 +225,28 @@ struct CurrentGeneration {
 /// Load `stack` through `isolate` with this runtime's effective
 /// limits, budgets, and per-layer capability sets.
 ///
-/// The generation-wide effect-call budget is the smallest of: the
-/// registered table's budget, the caller's `max_effect_calls`, and
-/// every layer's effective budget in the stack (slot ceilings lowered
-/// by declared overlay budgets). The table handed to the isolate is a
-/// fork, so each generation starts with a fresh budget counter.
+/// The generation-wide (host) effect-call ceiling is the smaller of
+/// the registered table's budget and the caller's
+/// `max_effect_calls`. Each layer's own budget (slot ceilings lowered
+/// by declared overlay budgets, carried per layer/helper in the
+/// stack) is enforced by the isolate backend on that layer's own
+/// effect calls only, so a low-budget declared sub-slot or helper
+/// never throttles unrelated slots. The table handed to the isolate
+/// is a fork, so each generation starts with a fresh budget counter.
 async fn load_stack(
     isolate: &dyn Isolate,
     effects: &EffectTable,
     limits: &ResourceLimits,
     stack: &ModuleStack,
 ) -> Result<Arc<dyn Generation>> {
-    let mut effective_limits = limits.clone();
-    for budget in stack.layer_budgets().values() {
-        effective_limits.max_effect_calls = effective_limits.max_effect_calls.min(*budget);
-    }
-    // Every layer of every chain counts, not just slot heads: an
-    // extends layer's lowered budget bounds the whole invocation.
-    for chain in stack.slot_chains().values() {
-        for layer in chain {
-            effective_limits.max_effect_calls = effective_limits.max_effect_calls.min(layer.budget);
-        }
-    }
-    for helper in stack.helpers() {
-        effective_limits.max_effect_calls = effective_limits.max_effect_calls.min(helper.budget);
-    }
-    let fork_budget = effects.budget().min(effective_limits.max_effect_calls);
+    let fork_budget = effects.budget().min(limits.max_effect_calls);
     let generation_effects = effects.fork_with_budget(fork_budget);
     let layer_capabilities = effective_layer_capabilities(stack, effects);
     isolate
         .load_with_layer_capabilities(
             Arc::new(stack.clone()),
             generation_effects,
-            effective_limits,
+            limits.clone(),
             &layer_capabilities,
         )
         .await

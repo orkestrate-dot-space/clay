@@ -7,8 +7,10 @@
 //! capability-checked effect calls. Loading snapshots the registered
 //! handlers for the stack's modules; a module with no registered handler
 //! fails the load with [`Error::LoadFailed`] before any handle exists.
-//! Memory/wall-time limits are not enforced by the mock; the effect-call
-//! budget lives on the injected table.
+//! Memory/wall-time limits are not enforced by the mock; the host
+//! effect-call budget lives on the injected table, and each layer's
+//! own budget (from the stack) is enforced per invoke on that layer's
+//! calls via a layer-scoped fork of the table.
 //!
 //! Handlers come in two shapes: synchronous closures via
 //! [`MockIsolate::register`] (`Fn(&EffectTable, &CapabilitySet, Value)
@@ -146,6 +148,17 @@ impl MockIsolate {
                 entries.insert(module_id.clone(), vm_name);
             }
         }
+        // Per-layer budgets keyed by layer VM name (slot layers and
+        // helpers), enforced per invoke on the entry layer's calls.
+        let mut layer_budgets: HashMap<String, usize> = HashMap::new();
+        for chain in stack.slot_chains().values() {
+            for layer in chain {
+                layer_budgets.insert(layer.vm_name(), layer.budget);
+            }
+        }
+        for helper in stack.helpers() {
+            layer_budgets.insert(helper.vm_name(), helper.budget);
+        }
         let id = GenerationId(self.next_generation.fetch_add(1, Ordering::SeqCst) + 1);
         Ok(Arc::new(MockGeneration {
             id,
@@ -153,6 +166,7 @@ impl MockIsolate {
             effects,
             capabilities: Arc::new(capabilities),
             entries: Arc::new(entries),
+            layer_budgets: Arc::new(layer_budgets),
             inflight: AtomicUsize::new(0),
         }))
     }
@@ -189,6 +203,8 @@ struct MockGeneration {
     capabilities: Arc<HashMap<String, CapabilitySet>>,
     /// Guest entry id → head layer VM name.
     entries: Arc<HashMap<ModuleId, String>>,
+    /// Layer VM name → that layer's own effect-call budget.
+    layer_budgets: Arc<HashMap<String, usize>>,
     inflight: AtomicUsize,
 }
 
@@ -220,7 +236,15 @@ impl Generation for MockGeneration {
             .get(&vm_name)
             .expect("capabilities snapshotted for every stack layer")
             .clone();
-        let effects = self.effects.clone();
+        // Layer-scoped budget: this entry layer's calls this invoke
+        // are capped by its own budget (and the host table ceiling),
+        // never by unrelated layers' budgets in the stack.
+        let effects = match self.layer_budgets.get(&vm_name) {
+            Some(budget) => self
+                .effects
+                .fork_with_budget(self.effects.budget().min(*budget)),
+            None => self.effects.clone(),
+        };
         Box::pin(async move {
             self.inflight.fetch_add(1, Ordering::SeqCst);
             let _guard = InflightGuard(&self.inflight);

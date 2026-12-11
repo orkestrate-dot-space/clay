@@ -66,7 +66,14 @@
 //! Any slot or helper layer may `import fn from "clay:slot/<slot>"`;
 //! the resolver maps it to a synthetic wrapper bound to that slot's
 //! *head* layer (a slot id that does not exist in the composed stack
-//! fails the load). Per invoke the host binds, through the same
+//! fails the load). The import is capability-checked (I2): every
+//! *reachable* grant of the target slot — the union of effective
+//! grants across **all** layers in its chain, so a zero-grant
+//! `extends` head on a privileged base still reaches the base grants
+//! (via `clay:prev`) — must be held exact-match by the importing
+//! layer's own effective grants, or the load fails. (`clay:prev`
+//! imports are exempt: they bind the previous layer under that
+//! layer's own grants.) Per invoke the host binds, through the same
 //! guest-unreachable registry, keyed by layer/wrapper VM name: the
 //! head layer's own frozen effects object and Rust validator
 //! functions compiled from the slot's schemas. The wrapper validates
@@ -118,11 +125,15 @@
 //! loops) and a `tokio::time::timeout` around the whole
 //! load/invoke future (stopping await points, tripping the instance
 //! cancel flag) (0 = no deadline), `max_effect_calls` → a per-invoke
-//! counter in this crate *in addition to* the `EffectTable`'s own
-//! (immutable) budget, which the caller normally constructs from the
-//! same limit. Both are enforced; the effective budget is the
-//! smaller of the two. The JS stack size is capped via
-//! `set_max_stack_size`.
+//! host-ceiling counter in this crate *in addition to* the
+//! `EffectTable`'s own (immutable) budget, which the caller normally
+//! constructs from the same limit. On top of the host ceiling, each
+//! layer's (and helper's) own budget from the composed stack is
+//! enforced per invoke on that layer's own effect calls through a
+//! per-layer counter: a low-budget declared sub-slot never throttles
+//! unrelated slots, and a layer exhausting its own budget fails with
+//! the standard `effect call budget exhausted (limit <N>)` error.
+//! The JS stack size is capped via `set_max_stack_size`.
 //!
 //! # Generations (1.4) and the instance pool (A1)
 //!
@@ -597,6 +608,16 @@ struct ResolverData {
     /// Guest slot id → its `clay:slot/<slot>` wrapper VM name. Only
     /// true slots (base or declared) appear here; helper ids do not.
     slot_wrapper_by_guest: HashMap<String, String>,
+    /// Guest slot id → its reachable grants: the union of effective
+    /// `(effect, constraint)` grants across **all** layers in the
+    /// slot's chain (base/declared, replaces, every extends). The
+    /// `clay:slot/<slot>` subset check (I2) requires an importer to
+    /// hold every reachable grant, because any layer in the chain is
+    /// reachable at call time (an extends head via `clay:prev`).
+    slot_reachable_grants: HashMap<String, Vec<CapabilityGrant>>,
+    /// Importing layer/helper VM name → that layer's own effective
+    /// grants (slot layer or helper grants from the composed stack).
+    importer_grants_by_vm: HashMap<String, Vec<CapabilityGrant>>,
     /// Every declared internal VM name.
     all_vms: HashSet<String>,
 }
@@ -674,7 +695,37 @@ fn resolve_import(
             ));
         }
         return match data.slot_wrapper_by_guest.get(rest) {
-            Some(wrapper_vm) => Ok(wrapper_vm.clone()),
+            Some(wrapper_vm) => {
+                // Capability-subset attenuation (I2): visibility of a
+                // slot does not grant authority to exercise effects
+                // its chain can reach. Every reachable grant of the
+                // target (union across all layers in its chain) must
+                // be held exact-match by the importing layer/helper.
+                // `clay:prev` is not checked here — it binds the
+                // previous layer under that layer's own grants.
+                let reachable = data
+                    .slot_reachable_grants
+                    .get(rest)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let importer_grants = data
+                    .importer_grants_by_vm
+                    .get(base)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if let Some(missing) = reachable
+                    .iter()
+                    .find(|grant| !importer_grants.contains(grant))
+                {
+                    return Err(format!(
+                        "module specifier '{name}' rejected: capability escalation — \
+                         target slot '{rest}' can exercise effect '{}' which is not \
+                         granted to importing layer '{base}' (exact-match required)",
+                        missing.effect
+                    ));
+                }
+                Ok(wrapper_vm.clone())
+            }
             None => Err(format!(
                 "module specifier '{name}' rejected: slot '{rest}' does not exist in \
                  the composed stack (invalid 'clay:slot/<slot_id>' import)"
@@ -864,6 +915,8 @@ fn make_effect_function<'js>(
     constraint: JsonValue,
     call_counter: Arc<AtomicUsize>,
     max_effect_calls: usize,
+    layer_call_counter: Arc<AtomicUsize>,
+    layer_budget: usize,
 ) -> std::result::Result<Function<'js>, String> {
     let function_name = effect_name.as_str().to_string();
     let function = Function::new(
@@ -874,6 +927,7 @@ fn make_effect_function<'js>(
             let effect_name = effect_name.clone();
             let constraint = constraint.clone();
             let call_counter = Arc::clone(&call_counter);
+            let layer_call_counter = Arc::clone(&layer_call_counter);
             async move {
                 let throw =
                     |ctx: &Ctx<'js>, message: &str| Err(Exception::throw_message(ctx, message));
@@ -881,9 +935,21 @@ fn make_effect_function<'js>(
                     Ok(value) => value,
                     Err(message) => return throw(&ctx, &message),
                 };
-                // Isolate-level per-invoke budget (1.3), on top of the
-                // EffectTable's own budget enforced inside `call`.
+                // Per-layer budget first: this layer's own calls are
+                // capped by its own budget from the composed stack.
+                // Then the isolate-level per-invoke host ceiling
+                // (1.3), on top of the EffectTable's own budget
+                // enforced inside `call`. The layer claim is rolled
+                // back if the host ceiling rejects, so a caught
+                // denial does not silently spend layer budget.
+                if layer_call_counter.fetch_add(1, Ordering::SeqCst) >= layer_budget {
+                    return throw(
+                        &ctx,
+                        &format!("effect call budget exhausted (limit {layer_budget})"),
+                    );
+                }
                 if call_counter.fetch_add(1, Ordering::SeqCst) >= max_effect_calls {
+                    layer_call_counter.fetch_sub(1, Ordering::SeqCst);
                     return throw(
                         &ctx,
                         &format!("effect call budget exhausted (limit {max_effect_calls})"),
@@ -970,6 +1036,8 @@ fn build_effects<'js>(
     table: &EffectTable,
     call_counter: &Arc<AtomicUsize>,
     max_effect_calls: usize,
+    layer_call_counter: &Arc<AtomicUsize>,
+    layer_budget: usize,
 ) -> std::result::Result<Object<'js>, String> {
     let effects =
         Object::new_proto(ctx.clone(), None).map_err(|error| error_message(ctx, &error))?;
@@ -989,6 +1057,8 @@ fn build_effects<'js>(
             grant.constraint.clone(),
             Arc::clone(call_counter),
             max_effect_calls,
+            Arc::clone(layer_call_counter),
+            layer_budget,
         )?;
         effects
             .set(grant.effect.as_str(), function)
@@ -1185,6 +1255,9 @@ struct QuickJsGeneration {
     entries: Arc<HashMap<ModuleId, String>>,
     /// Layer VM name → capability set (every slot layer and helper).
     capabilities: Arc<HashMap<String, CapabilitySet>>,
+    /// Layer VM name → that layer's own effect-call budget (every
+    /// slot layer and helper, from the composed stack).
+    layer_budgets: Arc<HashMap<String, usize>>,
     /// (wrapper VM name, previous layer VM name) per extends layer:
     /// at invoke, the previous layer's effects object is bound under
     /// the wrapper's key in the prev-effects registry.
@@ -1252,6 +1325,7 @@ impl QuickJsGeneration {
 
         let entry_name = entry.to_string();
         let capabilities = Arc::clone(&self.capabilities);
+        let layer_budgets = Arc::clone(&self.layer_budgets);
         let prev_bindings = Arc::clone(&self.prev_bindings);
         let slot_bindings = Arc::clone(&self.slot_bindings);
         let schemas = Arc::clone(&self.schemas);
@@ -1268,10 +1342,13 @@ impl QuickJsGeneration {
                     // layer's `prev` target, and for every slot head a
                     // `clay:slot/<slot>` wrapper may call — each from its
                     // own capability set, all sharing this instance's
-                    // per-invoke call counter. Keyed by layer VM name,
-                    // so a cross-slot call always fetches the *target
-                    // head's* effects, never a caller's, and nested /
-                    // concurrent (`Promise.all`) calls cannot mix them.
+                    // per-invoke host-ceiling counter, and each with its
+                    // own fresh per-layer counter capped by that layer's
+                    // budget from the composed stack. Keyed by layer VM
+                    // name, so a cross-slot call always fetches the
+                    // *target head's* effects, never a caller's, and
+                    // nested / concurrent (`Promise.all`) calls cannot
+                    // mix them.
                     let mut effects_by_vm: BTreeMap<String, Object<'_>> = BTreeMap::new();
                     let mut needed: Vec<&str> = vec![entry_vm.as_str()];
                     for (_wrapper_vm, prev_vm) in prev_bindings.iter() {
@@ -1287,12 +1364,19 @@ impl QuickJsGeneration {
                         let caps = capabilities
                             .get(vm)
                             .expect("capabilities snapshotted for every stack layer");
+                        let layer_budget = layer_budgets
+                            .get(vm)
+                            .copied()
+                            .expect("budgets snapshotted for every stack layer");
+                        let layer_counter = Arc::new(AtomicUsize::new(0));
                         let effects = build_effects(
                             &ctx,
                             caps,
                             &effects_table,
                             &call_counter,
                             max_effect_calls,
+                            &layer_counter,
+                            layer_budget,
                         )?;
                         effects_by_vm.insert(vm.to_string(), effects);
                     }
@@ -1561,6 +1645,9 @@ impl QuickJsIsolate {
         // Head VM names, for configured-set precedence.
         let mut head_vms: HashSet<String> = HashSet::new();
         let mut capabilities: HashMap<String, CapabilitySet> = HashMap::new();
+        let mut layer_budgets: HashMap<String, usize> = HashMap::new();
+        let mut slot_reachable_grants: HashMap<String, Vec<CapabilityGrant>> = HashMap::new();
+        let mut importer_grants_by_vm: HashMap<String, Vec<CapabilityGrant>> = HashMap::new();
         let mut entries: HashMap<ModuleId, String> = HashMap::new();
 
         modules.push((
@@ -1619,6 +1706,18 @@ impl QuickJsIsolate {
                     override_capabilities,
                 );
                 capabilities.insert(vm_name.clone(), caps);
+                layer_budgets.insert(vm_name.clone(), layer.budget);
+                importer_grants_by_vm.insert(vm_name.clone(), layer.grants.clone());
+                // Reachable grants of this slot: union across every
+                // layer in its chain (see ResolverData docs).
+                let reachable = slot_reachable_grants
+                    .entry(slot_id.as_str().to_string())
+                    .or_default();
+                for grant in &layer.grants {
+                    if !reachable.contains(grant) {
+                        reachable.push(grant.clone());
+                    }
+                }
                 modules.push((vm_name.clone(), layer.module.source.clone()));
                 contexts.insert(
                     vm_name,
@@ -1659,6 +1758,8 @@ impl QuickJsIsolate {
                 vm_name.clone(),
             );
             last_helper_vm.insert(helper.module.id.as_str().to_string(), vm_name.clone());
+            importer_grants_by_vm.insert(vm_name.clone(), helper.grants.clone());
+            layer_budgets.insert(vm_name.clone(), helper.budget);
             modules.push((vm_name.clone(), helper.module.source.clone()));
             contexts.insert(
                 vm_name.clone(),
@@ -1701,6 +1802,8 @@ impl QuickJsIsolate {
             head_vm_by_guest,
             helper_vm_by_owner,
             slot_wrapper_by_guest,
+            slot_reachable_grants,
+            importer_grants_by_vm,
             all_vms,
         });
         let sources: Arc<BTreeMap<String, String>> = Arc::new(modules.iter().cloned().collect());
@@ -1723,6 +1826,7 @@ impl QuickJsIsolate {
             id,
             entries: Arc::new(entries),
             capabilities: Arc::new(capabilities),
+            layer_budgets: Arc::new(layer_budgets),
             prev_bindings: Arc::new(prev_bindings),
             slot_bindings: Arc::new(slot_bindings),
             schemas,
@@ -1882,21 +1986,37 @@ mod tests {
             },
         );
         let all_vms: HashSet<String> = contexts.keys().cloned().collect();
+        // Every importer and both slots' reachable sets hold `exec`,
+        // so the subset check passes for the resolution tests below.
+        let exec = CapabilityGrant::new(
+            clay_core::EffectName::new("exec").unwrap(),
+            serde_json::json!(null),
+        );
         ResolverData {
             contexts,
             guest_ids: ids(&["main", "helper", "other"]),
             head_vm_by_guest: HashMap::from([
-                ("main".to_string(), b_vm),
+                ("main".to_string(), b_vm.clone()),
                 ("helper".to_string(), helper_vm.clone()),
-                ("other".to_string(), other_vm),
+                ("other".to_string(), other_vm.clone()),
             ]),
             helper_vm_by_owner: HashMap::from([(
                 ("a@0.1.0".to_string(), "helper".to_string()),
-                helper_vm,
+                helper_vm.clone(),
             )]),
             slot_wrapper_by_guest: HashMap::from([
                 ("main".to_string(), "clay:slot-for/main".to_string()),
                 ("other".to_string(), "clay:slot-for/other".to_string()),
+            ]),
+            slot_reachable_grants: HashMap::from([
+                ("main".to_string(), vec![exec.clone()]),
+                ("other".to_string(), vec![exec.clone()]),
+            ]),
+            importer_grants_by_vm: HashMap::from([
+                ("clay:base/main".to_string(), vec![exec.clone()]),
+                ("clay:layer/a@0.1.0/main".to_string(), vec![exec.clone()]),
+                ("clay:layer/b@0.1.0/main".to_string(), vec![exec.clone()]),
+                ("clay:helper/a@0.1.0/helper".to_string(), vec![exec]),
             ]),
             all_vms,
         }
@@ -2010,5 +2130,36 @@ mod tests {
         assert!(resolve_import("clay:prev-for/b@0.1.0/main", "clay:slot/other", &data).is_err());
         assert!(resolve_import(PREV_REGISTRY_VM, "clay:slot/other", &data).is_err());
         assert!(resolve_import("clay:base/main", "clay:slot-for/other", &data).is_err());
+    }
+
+    #[test]
+    fn clay_slot_import_requires_capability_subset() {
+        let mut data = resolver_data();
+        // Zero-grant importer (`[]`) cannot import a target whose
+        // reachable grants include `exec` (union across its chain,
+        // here simulated directly): capability escalation.
+        data.importer_grants_by_vm
+            .insert("clay:base/main".to_string(), vec![]);
+        let err = resolve_import("clay:base/main", "clay:slot/other", &data).unwrap_err();
+        assert!(err.contains("capability escalation"), "got {err}");
+        assert!(err.contains("'exec'"), "got {err}");
+        assert!(err.contains("'other'"), "got {err}");
+        assert!(err.contains("clay:base/main"), "got {err}");
+        // Granted importer (`{exec}`) importing a zero-grant callee
+        // (`[] ⊆ {exec}`) still resolves.
+        data.slot_reachable_grants
+            .insert("other".to_string(), vec![]);
+        assert_eq!(
+            resolve_import("clay:base/main", "clay:slot/other", &data).unwrap(),
+            "clay:slot-for/other"
+        );
+        // Zero-grant importer importing a zero-grant callee
+        // (`[] ⊆ []`) still resolves.
+        data.slot_reachable_grants
+            .insert("other".to_string(), vec![]);
+        assert_eq!(
+            resolve_import("clay:base/main", "clay:slot/other", &data).unwrap(),
+            "clay:slot-for/other"
+        );
     }
 }

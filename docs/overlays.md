@@ -140,6 +140,18 @@ target's output schema. Importing a slot that does not exist in the
 composed stack fails the load. Guest code cannot import a raw layer
 by its internal VM name (`clay:base/…`, `clay:layer/…`).
 
+Capability-subset rule (I2, enforced at load in the isolate
+resolver): the importing layer must hold **every reachable grant**
+of the target slot by exact `(effect, constraint)` match, or the
+import is rejected as capability escalation and the load fails.
+Reachable grants are the union across *all* layers in the target's
+chain — a zero-grant `extends` head on a privileged base still
+reaches the base grants via `clay:prev`, so a grants-empty caller
+cannot import that slot either. A granted caller importing a
+grants-empty callee (`[] ⊆ {exec}`) and a grants-empty caller
+importing a grants-empty declared sub-slot (`[] ⊆ []`) are fine.
+`clay:prev` is exempt (previous layer under its own grants).
+
 Dropping the declaring overlay removes its sub-slots — unless a
 still-active overlay targets (or parents from) one of them, in
 which case recomposition fails, the drop is rejected, and the
@@ -224,11 +236,16 @@ QuickJS its frozen per-layer `effects` object does not offer the
 effect at all — even if the slot granted that effect. Base (and
 `Declared`) layers carry their slot's full grants.
 
-The generation-wide effect-call budget enforced at runtime is the
-minimum of the registered table's budget, the runtime's
-`max_effect_calls` limit, and **every** layer's effective budget
-(slot ceilings lowered by declared budgets, declared sub-slot
-budgets included) across all chains and helpers. Each loaded
+Budgets are enforced per layer, not generation-wide minimums: the
+generation-wide (host) ceiling is the minimum of the registered
+table's budget and the runtime's `max_effect_calls` limit, and each
+layer's (and helper's) own effective budget — slot ceilings lowered
+by declared budgets, declared sub-slot budgets included — caps
+only that layer's own effect calls (per-layer counter in QuickJS;
+layer-scoped table fork in the mock). A declared sub-slot with
+budget 0 or 2 therefore never throttles unrelated slots, and a
+layer exhausting its own budget fails with the standard
+`effect call budget exhausted (limit <N>)` error. Each loaded
 generation gets a forked table, so budgets do not leak across
 generations.
 
