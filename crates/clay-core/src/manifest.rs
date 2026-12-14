@@ -55,6 +55,8 @@ impl Module {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Slot {
     pub id: ModuleId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_version: Option<Version>,
     pub module: Module,
     pub input_schema: Value,
     pub output_schema: Value,
@@ -63,6 +65,11 @@ pub struct Slot {
 }
 
 impl Slot {
+    pub fn with_contract_version(mut self, version: Version) -> Self {
+        self.contract_version = Some(version);
+        self
+    }
+
     pub fn new(
         id: ModuleId,
         module: Module,
@@ -78,6 +85,7 @@ impl Slot {
             )));
         }
         Ok(Self {
+            contract_version: None,
             id,
             module,
             input_schema,
@@ -239,6 +247,8 @@ impl OverlayTarget {
 pub struct DeclaredSlot {
     pub id: ModuleId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_version: Option<Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_slot: Option<ModuleId>,
     pub input_schema: Value,
     pub output_schema: Value,
@@ -249,6 +259,11 @@ pub struct DeclaredSlot {
 }
 
 impl DeclaredSlot {
+    pub fn with_contract_version(mut self, version: Version) -> Self {
+        self.contract_version = Some(version);
+        self
+    }
+
     pub fn new(
         id: ModuleId,
         parent_slot: Option<ModuleId>,
@@ -258,6 +273,7 @@ impl DeclaredSlot {
         budget: usize,
     ) -> Self {
         Self {
+            contract_version: None,
             id,
             parent_slot,
             input_schema,
@@ -283,6 +299,7 @@ impl DeclaredSlot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlotInfo {
     pub id: ModuleId,
+    pub contract_version: Option<Version>,
     pub input_schema: Value,
     pub output_schema: Value,
     pub grants: Vec<CapabilityGrant>,
@@ -297,11 +314,21 @@ impl SlotInfo {
     }
 }
 
+/// Explicit product and Slot requirements, independent of package version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compatibility {
+    pub product: String,
+    pub slots: BTreeMap<ModuleId, semver::VersionReq>,
+}
+
 /// Declared intent of an overlay: `replaces` **or** `extends` exactly one
 /// slot. Deserialization and [`OverlayManifest::validate`] both enforce
 /// this; [`compose`] then builds the per-slot chain.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OverlayManifest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<Compatibility>,
     pub name: OverlayName,
     pub version: Version,
     pub replaces: Option<ModuleId>,
@@ -329,6 +356,7 @@ pub struct OverlayManifest {
 impl OverlayManifest {
     pub fn builder(name: OverlayName, version: Version) -> OverlayManifestBuilder {
         OverlayManifestBuilder {
+            compatibility: None,
             name,
             version,
             replaces: None,
@@ -370,6 +398,46 @@ impl OverlayManifest {
         Ok(())
     }
 
+    // Called by both admission and composition. A previously admitted
+    // Plugin may see a different set of declared Slots at activation.
+    pub(crate) fn check_contracts<'a>(
+        &self,
+        base: &Base,
+        lookup: impl Fn(&ModuleId) -> Option<&'a Version>,
+    ) -> Result<()> {
+        let Some(req) = &self.compatibility else {
+            return Ok(());
+        };
+        let invalid =
+            |why: String| Error::InvalidManifest(format!("Plugin '{}': {why}", self.name));
+        if base.name() != Some(req.product.as_str()) {
+            return Err(invalid(format!(
+                "requires product '{}', found '{}'",
+                req.product,
+                base.name().unwrap_or("(unnamed)")
+            )));
+        }
+        if !req.slots.contains_key(self.target().slot()) {
+            return Err(invalid(format!(
+                "missing contract requirement for target '{}'",
+                self.target().slot()
+            )));
+        }
+        for (id, range) in &req.slots {
+            let version = lookup(id).ok_or_else(|| {
+                invalid(format!(
+                    "slot '{id}' has no available contract version (requires {range})"
+                ))
+            })?;
+            if !range.matches(version.as_semver()) {
+                return Err(invalid(format!(
+                    "slot '{id}' requires contract {range}, found {version}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The overlay's single target, as an [`OverlayTarget`].
     pub fn target(&self) -> OverlayTarget {
         match (&self.replaces, &self.extends) {
@@ -383,6 +451,7 @@ impl OverlayManifest {
 /// Builder for [`OverlayManifest`]; unset schemas default to JSON `null`.
 #[derive(Clone, Debug)]
 pub struct OverlayManifestBuilder {
+    compatibility: Option<Compatibility>,
     name: OverlayName,
     version: Version,
     replaces: Option<ModuleId>,
@@ -396,6 +465,11 @@ pub struct OverlayManifestBuilder {
 }
 
 impl OverlayManifestBuilder {
+    pub fn compatibility(mut self, requires: Compatibility) -> Self {
+        self.compatibility = Some(requires);
+        self
+    }
+
     pub fn replaces(mut self, slot: ModuleId) -> Self {
         self.replaces = Some(slot);
         self
@@ -455,6 +529,7 @@ impl OverlayManifestBuilder {
 
     pub fn build(self) -> Result<OverlayManifest> {
         let manifest = OverlayManifest {
+            compatibility: self.compatibility,
             name: self.name,
             version: self.version,
             replaces: self.replaces,
@@ -473,6 +548,8 @@ impl OverlayManifestBuilder {
 
 #[derive(Deserialize)]
 struct OverlayManifestRaw {
+    #[serde(default)]
+    compatibility: Option<Compatibility>,
     name: OverlayName,
     version: Version,
     #[serde(default)]
@@ -496,6 +573,7 @@ impl TryFrom<OverlayManifestRaw> for OverlayManifest {
 
     fn try_from(raw: OverlayManifestRaw) -> Result<Self> {
         let manifest = Self {
+            compatibility: raw.compatibility,
             name: raw.name,
             version: raw.version,
             replaces: raw.replaces,
@@ -533,6 +611,19 @@ pub struct Overlay {
 impl Overlay {
     pub fn new(manifest: OverlayManifest, modules: Vec<Module>) -> Self {
         Self { manifest, modules }
+    }
+
+    /// Identity of the parsed, runnable package. Key and file enumeration
+    /// order are irrelevant. Array order in the manifest and source bytes matter.
+    pub fn package_digest(&self) -> String {
+        let mut modules: Vec<_> = self.modules.iter().collect();
+        modules.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut data = serde_json::json!({"manifest": self.manifest, "modules": modules});
+        data.sort_all_objects();
+        let mut hash = Sha256::new();
+        hash.update(b"clay-package-v1\0");
+        hash.update(serde_json::to_vec(&data).expect("package is JSON"));
+        format!("sha256:{:x}", hash.finalize())
     }
 
     pub fn name(&self) -> &OverlayName {
@@ -893,6 +984,7 @@ pub fn compose(base: &Base, overlays: &[Overlay]) -> Result<ModuleStack> {
             (
                 slot.id.clone(),
                 SlotInfo {
+                    contract_version: slot.contract_version.clone(),
                     id: slot.id.clone(),
                     input_schema: slot.input_schema.clone(),
                     output_schema: slot.output_schema.clone(),
@@ -917,6 +1009,9 @@ pub fn compose(base: &Base, overlays: &[Overlay]) -> Result<ModuleStack> {
         let Some(target_info) = slot_infos.get(&slot_id).cloned() else {
             return Err(Error::MissingTarget(slot_id.clone()));
         };
+        overlay
+            .manifest
+            .check_contracts(base, |id| slot_infos.get(id)?.contract_version.as_ref())?;
         match &target {
             OverlayTarget::Replaces(_) => {
                 if extended_slots.contains(&slot_id) {
@@ -1011,6 +1106,7 @@ pub fn compose(base: &Base, overlays: &[Overlay]) -> Result<ModuleStack> {
             slot_infos.insert(
                 declared.id.clone(),
                 SlotInfo {
+                    contract_version: declared.contract_version.clone(),
                     id: declared.id.clone(),
                     input_schema: declared.input_schema.clone(),
                     output_schema: declared.output_schema.clone(),

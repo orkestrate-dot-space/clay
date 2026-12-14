@@ -2,6 +2,7 @@
 name = "sandbox-example"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 # CLI arguments are parsed with std::env::args (five commands, one flag):
 # adding clap would buy nothing here and widens the dependency surface.

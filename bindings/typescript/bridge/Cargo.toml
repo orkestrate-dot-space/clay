@@ -1,0 +1,13 @@
+[package]
+name = "clay-node-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+clay-core = { path = "../../../crates/clay-core" }
+clay-isolate-quickjs = { path = "../../../crates/clay-isolate-quickjs" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "rt", "sync", "macros", "time"] }

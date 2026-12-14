@@ -1,17 +1,24 @@
-# Writing a component
+# Building a product on Clay
 
-[AGENTS.md](../AGENTS.md) is authoritative.
+Start with a workflow that already works. Identify one decision that different users would reasonably make differently.
 
-## Steps
+In [Codemode](https://github.com/orkestrate-dot-space/codemode), a user might want shorter results or different search terminology. Neither change requires replacing an MCP client or rewriting a tool registry.
 
-From AGENTS.md, "Building a component on Clay (reminder)":
+| Design decision | Codemode source |
+| --- | --- |
+| Keep the external methods stable | [search and execute](https://github.com/orkestrate-dot-space/codemode/blob/main/src/mcp.rs) |
+| Define replaceable decisions, schemas and ceilings | [discover, execute, policy, shape](https://github.com/orkestrate-dot-space/codemode/blob/main/src/base.rs) |
+| Keep privileged operations in host handlers | [catalog, call, run_script](https://github.com/orkestrate-dot-space/codemode/blob/main/src/effects.rs) |
+| Re-admit persisted Plugins in order | [state and runtime construction](https://github.com/orkestrate-dot-space/codemode/blob/main/src/state.rs) |
 
-1. Depend on the Clay crate / package.
-2. Define your domain effect trait and implement the real handlers (the only code with real authority).
-3. Write base modules that will run inside the isolate; they receive the effects object.
-4. Declare schemas, required capabilities, and tests in the component manifest.
-5. Expose a stable outer interface (MCP tool, function, CLI, etc.) that asks the Clay runtime to load the current overlay stack and invoke the entry point.
+## Start smaller
 
-Agents later submit named overlays that replace or extend modules. Clay handles admission and hot-swap.
+The [Node example](../bindings/typescript/host/fixture.ts) needs just one Slot. The host owns a lookup service. The default title function can call it. The uppercase Plugin wraps the previous title function without acquiring the lookup grant. Start with this example if you want to change a live product from TypeScript.
 
-`examples/browser-tool` and `examples/sandbox` are the planned reference components (placeholders).
+For a Rust host, follow [the sandbox](../examples/sandbox/README.md). Define the base with `Slot::new` and `Base::new_named`, register handlers in an `EffectTable`, and construct a `Runtime` with a QuickJS backend and finite limits. Keep that runtime alive between calls.
+
+## Install and recover
+
+Use `Runtime::submit`, inspect the admission report and pass its token to `activate`. Persist a change only after activation succeeds. Keep the original packages and their order. On startup, submit and activate each again. Give operators a way to remove a broken package even when startup fails.
+
+When several changes must land together, build an independent candidate with the whole stack before switching traffic. Preserve the backing services across reloads. Test behavior before installation, after installation and after removal, including mandatory host checks. See [host responsibilities](trust.md).

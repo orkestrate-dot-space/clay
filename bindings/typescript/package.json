@@ -1,0 +1,59 @@
+{
+  "name": "@orkestrate/clay",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/guest.js",
+    "dist/guest.d.ts",
+    "dist/LICENSE",
+    "dist/native/Cargo.*",
+    "dist/native/**/Cargo.toml",
+    "dist/native/**/src/**/*.rs",
+    "build-plugin.mjs"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./guest": {
+      "types": "./dist/guest.d.ts",
+      "import": "./dist/guest.js"
+    }
+  },
+  "scripts": {
+    "build": "cargo build --locked -p clay-node-host && npm run build:ts",
+    "build:ts": "tsc -p tsconfig.json",
+    "plugin": "npm run build:ts && node build-plugin.mjs",
+    "build:examples": "tsc -p examples && tsc -p host",
+    "example:plugin": "npm run build:ts && npm run build:examples && node dist/host/export.js",
+    "test": "npm run build && npm run build:examples && node --test test/*.test.mjs",
+    "demo": "npm run build && npm run build:examples && node dist/host/demo.js",
+    "prepack": "npm run build:ts && node prepare-package.mjs",
+    "test:package": "node test/package-smoke.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.30"
+  },
+  "description": "Author Clay plugins in TypeScript and embed a Clay runtime in Node.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/orkestrate-dot-space/clay.git",
+    "directory": "bindings/typescript"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "clay-plugin": "build-plugin.mjs"
+  },
+  "dependencies": {
+    "typescript": "5.8.3"
+  }
+}

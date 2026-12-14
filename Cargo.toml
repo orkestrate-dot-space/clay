@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "bindings/typescript/bridge",
     "crates/clay-core",
     "crates/clay-isolate-quickjs",
     "crates/clay-isolate-wasm",

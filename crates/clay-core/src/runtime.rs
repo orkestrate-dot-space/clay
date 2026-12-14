@@ -47,6 +47,7 @@ use crate::ids::{BaseDigest, GenerationId, ModuleId, OverlayName, Version};
 use crate::isolate::{Generation, Isolate, ResourceLimits};
 use crate::manifest::{compose, Base, LayerKind, ModuleStack, Overlay, OverlayTarget};
 use crate::schema::SlotSchemaSet;
+use crate::{Compatibility, ContractSuite};
 
 /// Maximum number of `submit` admissions kept in the inspection
 /// history (A4). Oldest entries are dropped first.
@@ -56,6 +57,10 @@ pub const MAX_ADMISSION_HISTORY: usize = 64;
 /// name, version, and target, in activation order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayRef {
+    #[serde(default)]
+    pub package_digest: String,
+    #[serde(default)]
+    pub compatibility: Option<Compatibility>,
     pub name: OverlayName,
     pub version: Version,
     pub target: OverlayTarget,
@@ -105,6 +110,8 @@ impl LayerSnapshot {
 /// layer; every layer's own values are in `layers`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlotSnapshot {
+    #[serde(default)]
+    pub contract_version: Option<Version>,
     pub id: ModuleId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_slot: Option<ModuleId>,
@@ -252,9 +259,25 @@ async fn load_stack(
         .await
 }
 
+async fn checked_load(
+    isolate: &dyn Isolate,
+    effects: &EffectTable,
+    limits: &ResourceLimits,
+    stack: &ModuleStack,
+    validators: &SlotSchemaSet,
+    suite: &ContractSuite,
+) -> Result<Arc<dyn Generation>> {
+    if let Some(fixtures) = suite.fixture_table(effects)? {
+        let trial = load_stack(isolate, &fixtures, limits, stack).await?;
+        suite.run(&*trial, validators).await?;
+    }
+    load_stack(isolate, effects, limits, stack).await
+}
+
 /// Owns one fixed base, one isolate backend, the registered effects
 /// table, resource limits, and the currently serving generation.
 pub struct Runtime {
+    contracts: ContractSuite,
     base: Arc<Base>,
     isolate: Arc<dyn Isolate>,
     effects: EffectTable,
@@ -276,11 +299,32 @@ impl Runtime {
         effects: EffectTable,
         limits: ResourceLimits,
     ) -> Result<Self> {
+        Self::new_with_contracts(base, isolate, effects, limits, ContractSuite::default()).await
+    }
+
+    /// Verify the base and every candidate stack in a throwaway generation
+    /// before loading it with real host handlers.
+    pub async fn new_with_contracts(
+        base: Base,
+        isolate: Arc<dyn Isolate>,
+        effects: EffectTable,
+        limits: ResourceLimits,
+        contracts: ContractSuite,
+    ) -> Result<Self> {
         let base = Arc::new(base);
         let stack = Arc::new(compose(&base, &[])?);
         let validators = Arc::new(SlotSchemaSet::for_stack(&stack)?);
-        let generation = load_stack(&*isolate, &effects, &limits, &stack).await?;
+        let generation = checked_load(
+            &*isolate,
+            &effects,
+            &limits,
+            &stack,
+            &validators,
+            &contracts,
+        )
+        .await?;
         Ok(Self {
+            contracts,
             base,
             isolate,
             effects,
@@ -361,31 +405,33 @@ impl Runtime {
         // Optimistic commit (see module docs): load outside the lock,
         // commit under it only if the active stack is unchanged.
         loop {
-            let (snapshot_names, mut candidates) = {
+            let (snapshot_stack, mut candidates) = {
                 let active = self.lock_active();
-                let names = active
-                    .iter()
-                    .map(|overlay| overlay.name().clone())
-                    .collect::<Vec<_>>();
+                // Names can be reused for different package bytes during a load.
+                let original = Arc::clone(&self.read_current().stack);
                 let candidates = active
                     .iter()
                     .map(|overlay| overlay.overlay().clone())
                     .collect::<Vec<_>>();
-                (names, candidates)
+                (original, candidates)
             };
             candidates.push(admitted.overlay().clone());
             let stack = Arc::new(compose(&self.base, &candidates)?);
             let validators = Arc::new(SlotSchemaSet::for_stack(&stack)?);
-            let generation =
-                load_stack(&*self.isolate, &self.effects, &self.limits, &stack).await?;
+            let generation = checked_load(
+                &*self.isolate,
+                &self.effects,
+                &self.limits,
+                &stack,
+                &validators,
+                &self.contracts,
+            )
+            .await?;
             let mut active = self.lock_active();
-            let current_names = active
-                .iter()
-                .map(|overlay| overlay.name().clone())
-                .collect::<Vec<_>>();
-            if current_names == snapshot_names {
+            let mut current = self.write_current();
+            if Arc::ptr_eq(&current.stack, &snapshot_stack) {
                 active.push(admitted);
-                *self.write_current() = CurrentGeneration {
+                *current = CurrentGeneration {
                     generation,
                     stack,
                     validators,
@@ -408,34 +454,36 @@ impl Runtime {
     /// generation (and active stack) untouched.
     pub async fn drop(&self, name: &OverlayName) -> Result<()> {
         loop {
-            let (snapshot_names, candidates) = {
+            let (snapshot_stack, candidates) = {
                 let active = self.lock_active();
                 if !active.iter().any(|overlay| overlay.name() == name) {
                     return Err(Error::OverlayNotActive(name.clone()));
                 }
-                let names = active
-                    .iter()
-                    .map(|overlay| overlay.name().clone())
-                    .collect::<Vec<_>>();
+                // Names can be reused for different package bytes during a load.
+                let original = Arc::clone(&self.read_current().stack);
                 let candidates = active
                     .iter()
                     .filter(|overlay| overlay.name() != name)
                     .map(|overlay| overlay.overlay().clone())
                     .collect::<Vec<_>>();
-                (names, candidates)
+                (original, candidates)
             };
             let stack = Arc::new(compose(&self.base, &candidates)?);
             let validators = Arc::new(SlotSchemaSet::for_stack(&stack)?);
-            let generation =
-                load_stack(&*self.isolate, &self.effects, &self.limits, &stack).await?;
+            let generation = checked_load(
+                &*self.isolate,
+                &self.effects,
+                &self.limits,
+                &stack,
+                &validators,
+                &self.contracts,
+            )
+            .await?;
             let mut active = self.lock_active();
-            let current_names = active
-                .iter()
-                .map(|overlay| overlay.name().clone())
-                .collect::<Vec<_>>();
-            if current_names == snapshot_names {
+            let mut current = self.write_current();
+            if Arc::ptr_eq(&current.stack, &snapshot_stack) {
                 active.retain(|overlay| overlay.name() != name);
-                *self.write_current() = CurrentGeneration {
+                *current = CurrentGeneration {
                     generation,
                     stack,
                     validators,
@@ -474,6 +522,8 @@ impl Runtime {
             let refs = active
                 .iter()
                 .map(|overlay| OverlayRef {
+                    package_digest: overlay.overlay().package_digest(),
+                    compatibility: overlay.manifest().compatibility.clone(),
                     name: overlay.name().clone(),
                     version: overlay.manifest().version.clone(),
                     target: overlay.manifest().target(),
@@ -502,6 +552,7 @@ impl Runtime {
             slots.insert(
                 slot_id.clone(),
                 SlotSnapshot {
+                    contract_version: info.contract_version.clone(),
                     id: slot_id.clone(),
                     parent_slot: info.parent_slot.clone(),
                     declared_by: info.declared_by.clone(),

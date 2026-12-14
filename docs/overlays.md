@@ -1,12 +1,14 @@
-# Overlays
+# Plugin format and lifecycle
+
+See [Phase 1 compatibility](compatibility.md) for the optional manifest field `compatibility`, sub-slot `contract_version`, content digests and host tests.
 
 [AGENTS.md](../AGENTS.md) is authoritative. This describes the
-v0.0.2 overlay format and lifecycle: async admission/invocation
+v0.1.0 Plugin format and lifecycle: async admission/invocation
 (A1), `extends` stacking with `clay:prev` (A2) and
 overlay-declared attenuated sub-slots with `clay:slot/<id>`
 cross-slot calls (A3), and deterministic `Runtime::inspect()` (A4).
 
-An overlay is a named, versioned unit containing one or more modules
+A Plugin (called `Overlay` in Rust) is a named, versioned unit containing one or more modules
 and a manifest. Overlays compose in explicit order on top of an
 immutable base; they never mutate the base or each other (I4). An
 `Overlay` value is inert data — it cannot run until admission mints

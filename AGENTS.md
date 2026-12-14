@@ -15,7 +15,7 @@ Clay is **not** an agent harness. It is the library and conventions that make in
 3. **Admission before activation.** No agent-submitted module runs until it has passed schema/type checks, capability checks, resource budgets, and any declared tests.
 4. **Overlays are layered and named.** Modifications are independent, versioned layers on top of an immutable base. They compose explicitly. They do not mutate the base or each other in place.
 5. **Rollback ≠ undo side effects.** Dropping an overlay restores previous definitions. External effects that already occurred are the responsibility of the effect implementation (idempotency, compensating actions, or explicit non-rollbackable marking).
-6. **Real languages inside isolates.** Agents and component authors write ordinary TypeScript, Python, or WASM. Clay does not impose a custom homoiconic dialect.
+6. **Real languages inside isolates.** Agents write ES2020 JavaScript or compile TypeScript before admission. Python and Wasm are future work. Clay does not impose a custom homoiconic dialect.
 7. **One Rust core.** The substrate logic lives in Rust. Language bindings are thin. Do not reimplement core isolation, overlay, or admission logic in other languages.
 
 ## Architecture
@@ -38,7 +38,7 @@ Clay is **not** an agent harness. It is the library and conventions that make in
                            │
 ┌──────────────────────────▼──────────────────────────────┐
 │  Isolate Runtime                                        │
-│  - QuickJS / V8 / WASM                                  │
+│  - QuickJS                                              │
 │  - zero ambient authority                               │
 │  - injected effects object only                         │
 │  - hot-swap of module stack                             │
@@ -61,7 +61,7 @@ clay/
 │   ├── clay-isolate-wasm/
 │   └── clay-macros/        # optional derive/helpers
 ├── bindings/
-│   ├── typescript/         # N-API or WASM bindings + types
+│   ├── typescript/         # Node host bridge + guest types
 │   └── python/             # PyO3 or WASM bindings
 ├── examples/
 │   ├── browser-tool/       # reference browser-use component
@@ -79,7 +79,7 @@ clay/
 
 - **Core:** Rust (2021 edition or later)
 - **Primary isolate targets:** QuickJS, WASM (wasmtime)
-- **Bindings:** TypeScript (via N-API or wasm-bindgen), Python (PyO3)
+- **Bindings:** TypeScript (Node and a Rust child process), Python planned
 - **Schemas:** JSON Schema or a small Rust-native schema crate
 - **Testing:** cargo test, plus isolate-level integration tests
 
@@ -138,7 +138,7 @@ Overlays compose in explicit order on top of the immutable base.
 
 ## Current status
 
-v0.0.2 substrate capabilities implemented alongside the v0.0.1
+v0.1.0 substrate capabilities implemented alongside the v0.0.1
 `sandbox` example (file-backed CLI: `run` / `submit` / `activate` /
 `drop` / `stack`, zero-trusted re-admission of persisted overlays on
 every startup, one working overlay `format/compact-json`, one
@@ -189,15 +189,14 @@ budget → declared tests, minting the unforgeable `AdmittedOverlay`
 bound to a base digest; `Runtime::submit` admits against the active
 stack), exact-match capability/budget checks, negative tests at each
 boundary, and transactional hot-swap (a failed load leaves the
-previous generation serving). Not yet: bindings, and the WASM
-isolate placeholder.
+previous generation serving). The TypeScript preview lives in bindings/typescript. Python and Wasm are placeholders.
 
 **I6 staging:** isolate code is ordinary ES2020 JavaScript (ES modules)
 running in QuickJS. TypeScript is authored/type-checked/stripped
 outside the isolate; WASM and Python are later backends behind the
 same `Isolate` trait.
 
-Build/test (the three gates):
+Build/test (plus npm ci and npm test in bindings/typescript for the Node bridge):
 
 ```
 cargo test --workspace

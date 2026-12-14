@@ -235,6 +235,7 @@ pub(crate) fn effective_layer_capabilities(
 
 fn base_slot_info(slot: &Slot) -> SlotInfo {
     SlotInfo {
+        contract_version: slot.contract_version.clone(),
         id: slot.id.clone(),
         input_schema: slot.input_schema.clone(),
         output_schema: slot.output_schema.clone(),
@@ -247,6 +248,7 @@ fn base_slot_info(slot: &Slot) -> SlotInfo {
 
 fn declared_slot_info(declared: &DeclaredSlot, declared_by: &OverlayName) -> SlotInfo {
     SlotInfo {
+        contract_version: declared.contract_version.clone(),
         id: declared.id.clone(),
         input_schema: declared.input_schema.clone(),
         output_schema: declared.output_schema.clone(),
@@ -313,6 +315,13 @@ fn schema_check(
     active_declared: &BTreeMap<ModuleId, SlotInfo>,
 ) -> std::result::Result<(), String> {
     let manifest = &overlay.manifest;
+    manifest
+        .check_contracts(base, |id| {
+            base.slot(id)
+                .and_then(|s| s.contract_version.as_ref())
+                .or_else(|| active_declared.get(id)?.contract_version.as_ref())
+        })
+        .map_err(|e| e.to_string())?;
     for (label, declared, expected) in [
         ("input_schema", &manifest.input_schema, &target.input_schema),
         (

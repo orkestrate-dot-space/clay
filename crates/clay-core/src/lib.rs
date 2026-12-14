@@ -18,6 +18,8 @@
 
 pub mod admission;
 pub mod capability;
+pub mod compatibility;
+pub mod contract;
 pub mod error;
 pub mod ids;
 pub mod isolate;
@@ -37,12 +39,14 @@ pub use capability::{
     CapabilityGrant, CapabilitySet, EffectHandler, EffectSpec, EffectTable, FnHandler,
     RollbackClass, SyncEffectHandler, SyncFnHandler,
 };
+pub use contract::{ContractSuite, ContractTest, Expected};
 pub use error::{Error, Result};
 pub use ids::{BaseDigest, CapabilityId, EffectName, GenerationId, ModuleId, OverlayName, Version};
 pub use isolate::{Generation, Isolate, ResourceLimits};
 pub use manifest::{
-    compose, Base, DeclaredSlot, HelperLayer, Language, LayerKind, Module, ModuleStack, Overlay,
-    OverlayManifest, OverlayManifestBuilder, OverlayTarget, Slot, SlotInfo, SlotLayer, StackLayer,
+    compose, Base, Compatibility, DeclaredSlot, HelperLayer, Language, LayerKind, Module,
+    ModuleStack, Overlay, OverlayManifest, OverlayManifestBuilder, OverlayTarget, Slot, SlotInfo,
+    SlotLayer, StackLayer,
 };
 #[cfg(any(feature = "testing", test))]
 pub use mock::MockIsolate;

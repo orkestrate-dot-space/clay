@@ -1,7 +1,7 @@
 # Architecture
 
 [AGENTS.md](../AGENTS.md) is authoritative. This file describes the
-v0.0.2 substrate as implemented: **A1** async traits + a re-entrant
+v0.1.0 substrate as implemented: **A1** async traits + a re-entrant
 QuickJS generation pool, **A2** `extends` stacking via `clay:prev`,
 **A3** capability-safe `clay:slot/<id>` cross-slot calls and
 overlay-declared attenuated sub-slots, and **A4** deterministic
@@ -28,7 +28,7 @@ overlay-declared attenuated sub-slots, and **A4** deterministic
                            │
 ┌──────────────────────────▼──────────────────────────────┐
 │  Isolate Runtime                                        │
-│  - QuickJS / V8 / WASM                                  │
+│  - QuickJS                                              │
 │  - zero ambient authority                               │
 │  - injected effects object only                         │
 │  - hot-swap of module stack                             │
@@ -50,7 +50,7 @@ clay/
 │   ├── clay-isolate-quickjs/
 │   ├── clay-isolate-wasm/  # placeholder, not yet implemented
 │   └── clay-macros/        # optional derive/helpers
-├── bindings/               # not yet implemented (thin wrappers over clay-core)
+├── bindings/               # TypeScript host bridge and guest types, Python placeholder
 ├── examples/
 │   └── sandbox/            # reference code-execution component (v0.0.1)
 ├── docs/

@@ -1,13 +1,11 @@
-# Workspace status
+# Workspace map
 
-The workspace has been prepared for implementation: directory layout from [AGENTS.md](../AGENTS.md) created; placeholder crates `clay-isolate-quickjs`, `clay-isolate-wasm`, `clay-macros` added as empty workspace members; placeholder READMEs for `bindings/` and `examples/`; starter files `.gitignore`, `rust-toolchain.toml`, `.editorconfig`, `opencode.json`; docs stubs.
+| Path | Role |
+| --- | --- |
+| [clay-core](../crates/clay-core) | Executor-independent admission, composition, effect checks, inspection and generation lifecycle |
+| [clay-isolate-quickjs](../crates/clay-isolate-quickjs) | QuickJS, asynchronous host calls, module loading, instance pool and limits |
+| [TypeScript](../bindings/typescript) | Typed Plugin authoring and a Node host with a local Rust bridge |
+| [Sandbox](../examples/sandbox) | Rust reference host with a file-backed CLI |
+| [Codemode](https://github.com/orkestrate-dot-space/codemode) | Separate product and MCP integration |
 
-No substrate logic is implemented yet. The workspace is ready for implementation work.
-
-## Check commands
-
-```
-cargo check --workspace
-cargo fmt --all --check
-cargo clippy --workspace --all-targets
-```
+The Python binding, Wasm backend and macros are placeholders. Workspace crate versions are independent of repository tags. See the [README](../README.md) for build and verification commands.
